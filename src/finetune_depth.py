@@ -50,6 +50,7 @@ from streamvggt.depth_cond import (
     MetricCfg,
     MetricStreamVGGT,
     ScaleReadout,
+    RayHeadCfg,
     ScaleTokenCfg,
     TrainCondCfg,
     experiment_hash,
@@ -58,6 +59,7 @@ from streamvggt.depth_cond import (
     seed_everything,
     simulate_sparse_depth,
 )
+from streamvggt.depth_cond.rays import angular_error_deg, ray_direction_loss
 from streamvggt.depth_cond.scale_token import scale_readout_loss, withhold_depth_tail
 from eval.boundary import boundary_f1, fed_pixel_metrics
 from eval.temporal_consistency.metrics import depth_evaluation, tae
@@ -138,6 +140,7 @@ class FinetuneDepthCfg:
     encoder_cache: EncoderCacheCfg = field(default_factory=EncoderCacheCfg)
     train: TrainCondCfg = field(default_factory=TrainCondCfg)
     scale_token: ScaleTokenCfg = field(default_factory=ScaleTokenCfg)
+    ray_head: RayHeadCfg = field(default_factory=RayHeadCfg)
     # frozen monocular teacher for the edge-aware loss (--loss.edge-weight);
     # run online on every training and validation frame (streamvggt.teacher)
     teacher: TeacherCfg = field(default_factory=TeacherCfg)
@@ -968,6 +971,16 @@ def train_loop(
                 readout = scale_readout_loss(result["pred"], result["views"], st.target)
                 loss = loss + st.readout_weight * readout
                 loss_details["scale_readout"] = readout.detach()
+            if mcfg.ray_head.enabled:
+                if already_backprop:
+                    raise RuntimeError(
+                        "the ray direction loss needs the loss before backprop"
+                    )
+                rays = ray_direction_loss(
+                    result["pred"], result["views"], unwrapped_model.patch_size
+                )
+                loss = loss + mcfg.ray_head.weight * rays
+                loss_details["ray_direction"] = rays.detach()
             loss_value = float(loss)
             _check_finite_loss(loss_value, loss_details, accelerator)
             if not already_backprop:
@@ -1206,6 +1219,23 @@ def _val_depth_metrics(views: list[dict], preds: list[dict]) -> dict[str, list[f
         f1 = f1[torch.isfinite(f1)]
         if len(f1):
             out.setdefault(f"{ds}/boundary_f1", []).append(float(f1.mean()))
+        # a run with the ray head: the angle between its directions and the
+        # intrinsics', in degrees, mean over the clip's frames (a frame with a
+        # non-finite direction is NaN and left out)
+        if all("ray_dirs" in p for p in preds):
+            err = torch.stack(
+                [
+                    angular_error_deg(
+                        p["ray_dirs"][b].float().cpu(),
+                        v["camera_intrinsics"][b].cpu(),
+                        tuple(int(x) for x in v["img"].shape[-2:]),
+                    )
+                    for v, p in zip(views, preds, strict=True)
+                ]
+            )
+            err = err[torch.isfinite(err)]
+            if len(err):
+                out.setdefault(f"{ds}/ray_angle_err_deg", []).append(float(err.mean()))
 
         aligned = aligned.reshape(S, H, W).numpy()
         mask_np = mask.numpy()
@@ -1640,6 +1670,7 @@ def main(cfg: FinetuneDepthCfg) -> None:
         encoder_cache=cfg.encoder_cache,
         train=cfg.train,
         scale_token=cfg.scale_token,
+        ray_head=cfg.ray_head,
     ).validate()
     if mcfg.train.window is not None and cfg.loss.recipe in _POINT_SUPERVISED_RECIPES:
         raise ValueError(
