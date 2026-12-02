@@ -47,6 +47,22 @@ sliding KV cache of `--window` frames, the deployment setting. A curve is
           all-zero validity mask, the model's "no measurement"); omitted =
           fed on every frame. Ignored for `base`, which takes no depth.
 
+`LABEL=SOURCE@fed:SCHEDULE` feeds the sparse depth on the scheduled frames
+only, for the cases a single dropout frame cannot express -- depth that
+arrives late, comes and goes, or returns after a gap (the first frame need
+not have any):
+
+  A-B          frames A <= t < B, e.g. `@fed:30-50`; several with commas,
+               `@fed:0-20,100-120`
+  everyPxL     L fed frames at the start of every P, `@fed:every50x5`;
+               `everyPxLoO` starts the pattern at frame O
+
+A scheduled curve's s_ref is the median scale over the first --ref-frames
+of its first run of fed frames, so its drift is from the scale it had when
+it was first given depth; `@DROP` is the schedule `0-DROP`. Fed frames are
+shaded when every scheduled curve of a run shares one schedule (the title
+names the scheduled curves when the run has others too).
+
 `LABEL=SOURCE[@DROP]+emaALPHA` adds the non-learned scale correction on top
 of the model's output (ema_correct): per frame, e_t = median log(fed / pred)
 over the fed pixels, m_t = ALPHA m_{t-1} + (1 - ALPHA) e_t (held where a frame
@@ -79,7 +95,9 @@ For curves with a scale token it also writes <out>/scale_token.png: the
 token's readout against the scene's scale (the readout's training target on
 the full GT, the running median log depth), the token's L2 norm, both over
 the clip, and readout against scene scale per clip; per_frame.csv carries
-them as scene_log / readout_log / token_norm.
+them as scene_log / readout_log / token_norm. Every frame's metric AbsRel
+and delta1 on the scored pixels (the prediction as it is, no alignment) are
+in per_frame.csv too (abs_rel, delta1), drawn in <out>/accuracy.png.
 
 Summary and figures are computed from per_frame.csv's rows, so a finished
 run is redrawn without a GPU (after a change to a statistic or a plot):
@@ -98,6 +116,7 @@ import csv
 import json
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -159,6 +178,21 @@ class Curve:
     source: str  # "base", "promptda", "promptda-hold" or a run directory
     drop: int | None  # first frame without sparse depth; None = always fed
     ema: float | None = None  # ALPHA of the +ema output correction; None = off
+    fed: str | None = None  # `@fed:` schedule text (parse_schedule); None = no schedule
+
+    @property
+    def withholds(self) -> bool:
+        """Whether some frames get no sparse depth (@DROP or @fed:)."""
+        return self.drop is not None or self.fed is not None
+
+    def fed_mask(self, n_frames: int) -> np.ndarray:
+        """[n_frames] bool: the frames that are given their sparse depth."""
+        if self.fed is not None:
+            return schedule_mask(self.fed, n_frames)
+        mask = np.ones(n_frames, bool)
+        if self.drop is not None:
+            mask[self.drop :] = False
+        return mask
 
     @property
     def is_base(self) -> bool:
@@ -190,11 +224,71 @@ class Curve:
         return self.metric
 
 
+_EVERY = re.compile(r"every(\d+)x(\d+)(?:o(\d+))?")
+_RANGE = re.compile(r"(\d+)-(\d+)")
+
+
+def parse_schedule(text: str) -> list[tuple]:
+    """The parts of a `@fed:` schedule: ("range", A, B) for `A-B` (frames
+    A <= t < B) and ("every", P, L, O) for `everyPxL[oO]` (L frames at the
+    start of every P, from frame O), comma separated."""
+    parts = []
+    for item in text.split(","):
+        if m := _RANGE.fullmatch(item):
+            a, b = int(m[1]), int(m[2])
+            if a >= b:
+                raise ValueError(f"schedule {text!r}: range {item!r} is empty")
+            parts.append(("range", a, b))
+        elif m := _EVERY.fullmatch(item):
+            period, length, offset = int(m[1]), int(m[2]), int(m[3] or 0)
+            if not 0 < length < period:
+                raise ValueError(f"schedule {text!r}: {item!r} wants 0 < L < P")
+            parts.append(("every", period, length, offset))
+        else:
+            raise ValueError(
+                f"schedule {text!r}: {item!r} is neither A-B nor everyPxL[oO]"
+            )
+    return parts
+
+
+def schedule_mask(text: str, n_frames: int) -> np.ndarray:
+    """[n_frames] bool: the frames a `@fed:` schedule feeds."""
+    t = np.arange(n_frames)
+    mask = np.zeros(n_frames, bool)
+    for kind, *v in parse_schedule(text):
+        if kind == "range":
+            mask |= (t >= v[0]) & (t < v[1])
+        else:
+            period, length, offset = v
+            mask |= (t >= offset) & ((t - offset) % period < length)
+    return mask
+
+
+def fed_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """The (start, end) of every run of True frames, end exclusive."""
+    edges = np.flatnonzero(np.diff(np.r_[False, mask, False].astype(np.int8)))
+    return [(int(a), int(b)) for a, b in zip(edges[::2], edges[1::2], strict=True)]
+
+
+def reference_frames(curve: Curve, n_frames: int, ref_frames: int) -> np.ndarray:
+    """The frame indices s_ref is taken over: the first --ref-frames, or for a
+    scheduled curve the first --ref-frames of its first run of fed frames
+    (so `@fed:0-20` is `@20`, and a long run does not average over the drift
+    it is the reference for)."""
+    if curve.fed is None:
+        return np.arange(min(ref_frames, n_frames))
+    start, end = fed_runs(curve.fed_mask(n_frames))[0]
+    return np.arange(start, min(end, start + ref_frames))
+
+
 def parse_curve(spec: str) -> Curve:
-    """LABEL=SOURCE[@DROP][+emaALPHA]."""
+    """LABEL=SOURCE[@DROP | @fed:SCHEDULE][+emaALPHA]."""
     label, sep, rest = spec.partition("=")
     if not sep or not label or not rest:
-        raise ValueError(f"--curve wants LABEL=SOURCE[@DROP][+emaALPHA], got {spec!r}")
+        raise ValueError(
+            "--curve wants LABEL=SOURCE[@DROP | @fed:SCHEDULE][+emaALPHA], "
+            f"got {spec!r}"
+        )
     rest, plus, alpha = rest.partition("+ema")
     ema = None
     if plus:
@@ -205,8 +299,14 @@ def parse_curve(spec: str) -> Curve:
         if not 0.0 <= ema < 1.0:
             raise ValueError(f"--curve {spec!r}: ALPHA must be in [0, 1)")
     source, at, drop = rest.rpartition("@") if "@" in rest else (rest, "", "")
+    if at and drop.startswith("fed:"):
+        schedule = drop[len("fed:") :]
+        parse_schedule(schedule)  # refused here, not after the models load
+        return Curve(label, source, None, ema, schedule)
     if at and not drop.isdigit():
-        raise ValueError(f"--curve {spec!r}: DROP must be a frame index")
+        raise ValueError(
+            f"--curve {spec!r}: after @ comes a DROP frame index or fed:SCHEDULE"
+        )
     return Curve(label, source, int(drop) if at else None, ema)
 
 
@@ -237,7 +337,9 @@ OVGGT_PREFIX = "ovggt:"
 CACHE_ARM_SOURCES = ("infinite_vggt", "ovggt")
 
 
-def load_curve_model(curve: Curve, base_ckpt: str, device: torch.device):
+def load_curve_model(
+    curve: Curve, base_ckpt: str, device: torch.device, ovggt_budget: int | None = None
+):
     """(model, amp): the run's checkpoint-last and its own saved precision, as
     bench_checkpoint scores it; the pretrained StreamVGGT under bf16 autocast;
     PromptDA's arm (its own precision, amp unused)."""
@@ -269,7 +371,11 @@ def load_curve_model(curve: Curve, base_ckpt: str, device: torch.device):
     if curve.is_ovggt:
         from eval import ovggt_cache
 
-        ovggt, metric, amp = ovggt_cache.load(curve.source[len(OVGGT_PREFIX) :], device)
+        run_dir = curve.source[len(OVGGT_PREFIX) :]
+        if ovggt_budget is None:  # OVGGT's own default
+            ovggt, metric, amp = ovggt_cache.load(run_dir, device)
+        else:
+            ovggt, metric, amp = ovggt_cache.load(run_dir, device, ovggt_budget)
         return (ovggt, metric), amp
     # the streaming loop calls the aggregator directly, never with a cache key
     run = load_run_model(curve.source, "last", device, encoder_cache=False)
@@ -339,15 +445,32 @@ def cache_arm_depth(arm, seq, spec, gt_hw) -> np.ndarray:
     return BB.register_to_gt(raw, seq, spec, frames.shape[1:3], tuple(gt_hw))
 
 
-def withhold_depth(views: list[dict], drop: int | None) -> None:
-    """Frames from `drop` on get no sparse depth: zero depth AND a zero
+def withhold_frames(views: list[dict], fed: np.ndarray) -> None:
+    """Frames where `fed` is False get no sparse depth: zero depth AND a zero
     validity mask, which the model reads as "no measurement" (in place)."""
-    if drop is None:
-        return
-    for view in views[drop:]:
-        if "sparse_depth" in view:
+    for view, keep in zip(views, fed, strict=True):
+        if not keep and "sparse_depth" in view:
             view["sparse_depth"] = torch.zeros_like(view["sparse_depth"])
             view["sparse_depth_mask"] = torch.zeros_like(view["sparse_depth_mask"])
+
+
+def withhold_depth(views: list[dict], drop: int | None) -> None:
+    """Frames from `drop` on get no sparse depth (withhold_frames)."""
+    if drop is not None:
+        withhold_frames(views, np.arange(len(views)) < drop)
+
+
+def frame_accuracy(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray):
+    """([S] AbsRel, [S] delta1) of the prediction as it is (metric, no
+    alignment) over the scored pixels; NaN for a frame with none."""
+    absrel, d1 = np.full(len(gt), np.nan), np.full(len(gt), np.nan)
+    for i in range(len(gt)):
+        m = scored[i] & np.isfinite(pred[i]) & (pred[i] > 0)
+        if m.any():
+            p, g = pred[i][m], gt[i][m]
+            absrel[i] = float(np.mean(np.abs(p - g) / g))
+            d1[i] = float(np.mean(np.maximum(p / g, g / p) < 1.25))
+    return absrel, d1
 
 
 def frame_scales(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray) -> np.ndarray:
@@ -361,12 +484,13 @@ def frame_scales(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray) -> np.nda
     return out
 
 
-def drift_rows(scales: np.ndarray, ref_frames: int) -> tuple[np.ndarray, np.ndarray]:
+def drift_rows(scales: np.ndarray, ref_frames) -> tuple[np.ndarray, np.ndarray]:
     """(relative, absolute) per frame: |log(s_t / s_ref)| with s_ref the
-    median scale over the first ref_frames frames, and |log s_t|."""
+    median scale over the reference frames (the first `ref_frames` of them,
+    or an index array: reference_frames), and |log s_t|."""
     log_s = np.log(scales)
-    ref = np.nanmedian(log_s[:ref_frames])
-    return np.abs(log_s - ref), np.abs(log_s)
+    ref = log_s[:ref_frames] if isinstance(ref_frames, int) else log_s[ref_frames]
+    return np.abs(log_s - np.nanmedian(ref)), np.abs(log_s)
 
 
 def band(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -576,6 +700,9 @@ HEADERS = {
         "scene_log",
         "readout_log",
         "token_norm",
+        # metric accuracy on the scored pixels (frame_accuracy); absent before 2026-11-26
+        "abs_rel",
+        "delta1",
     ],
     "response": ["curve", "perturbation", "clip", "frame", "u", "r", "q", "r_fed"],
     "splice": ["curve", "factor", "pair", "frame", "scale", "median_scaled_absrel"],
@@ -664,7 +791,7 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                 # already on the GT grid (register_to_gt, as benchmarked)
                 hold = curve.drop if curve.source == "promptda-hold" else None
                 if curve.source == "promptda":
-                    withhold_depth(curve_views, curve.drop)
+                    withhold_frames(curve_views, curve.fed_mask(len(gt)))
                 pred_gt = promptda_depth(
                     model, seq, spec, curve_views, gt.shape[1:], hold
                 )
@@ -672,11 +799,12 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                 pred_gt = cache_arm_depth(model, seq, spec, gt.shape[1:])
             else:
                 if curve.takes_depth:
-                    withhold_depth(curve_views, curve.drop)
+                    withhold_frames(curve_views, curve.fed_mask(len(gt)))
                 pred = curve_depth(curve, model, curve_views, args.window, amp, held)
                 pred_gt = model_to_gt(pred, gt.shape[1:], box)
             s = frame_scales(pred_gt, gt, scored)
-            r, a = drift_rows(s, args.ref_frames)
+            r, a = drift_rows(s, reference_frames(curve, len(gt), args.ref_frames))
+            absrel, d1 = frame_accuracy(pred_gt, gt, scored)
             nan = np.full(len(s), np.nan)
             readout = held.get("readout_log", nan)
             norm = held.get("token_norm", nan)
@@ -691,6 +819,8 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                     scene[i],
                     readout[i],
                     norm[i],
+                    absrel[i],
+                    d1[i],
                 )
                 for i in range(len(s))
             ]
@@ -729,7 +859,7 @@ def plot_scale_token(args, curves, series, out: Path) -> list[dict]:
         norm = stack(c.label, "token_norm")
         x = np.arange(scene.shape[1])
         last = scene.shape[1] - 1
-        fed = last if c.drop is None else max(c.drop - 1, 0)
+        fed = int(np.flatnonzero(c.fed_mask(last + 1))[-1])  # the last fed frame
         _band_line(ax2, x, norm, color, c.label)
         entry = {
             "label": c.label,
@@ -766,6 +896,7 @@ def plot_scale_token(args, curves, series, out: Path) -> list[dict]:
                 linestyle=":",
                 linewidth=1,
             )
+        _shade_fed(ax, curves, len(x))
         ax.set_xlabel("frame index")
         _style(ax)
     ax1.axhline(0, color="#9ca3af", linewidth=0.8)
@@ -788,6 +919,71 @@ def plot_scale_token(args, curves, series, out: Path) -> list[dict]:
     return stats
 
 
+def shared_schedule(curves) -> str | None:
+    """The one `@fed:` schedule every scheduled curve has, or None (no
+    scheduled curve, or several schedules: nothing all of them share)."""
+    schedules = {c.fed for c in curves if c.fed is not None}
+    return schedules.pop() if len(schedules) == 1 else None
+
+
+def _shade_fed(ax, curves, n_frames: int) -> None:
+    """Grey bands over the frames the scheduled curves are fed."""
+    schedule = shared_schedule(curves)
+    if schedule is None:
+        return
+    for start, end in fed_runs(schedule_mask(schedule, n_frames)):
+        ax.axvspan(start - 0.5, end - 0.5, color="#9ca3af", alpha=0.18, linewidth=0)
+
+
+def _fed_split(values: np.ndarray, fed: np.ndarray) -> dict:
+    """Mean over clips and frames of a [clips, S] statistic: on the fed
+    frames, on the unfed frames after the first fed one, and on the unfed
+    frames before it (None for an empty set)."""
+    first = int(np.flatnonzero(fed)[0])
+    after = np.arange(len(fed)) > first
+
+    def mean(sel):
+        if not sel.any() or not np.isfinite(values[:, sel]).any():
+            return None
+        return float(np.nanmean(values[:, sel]))
+
+    return {
+        "fed": mean(fed),
+        "unfed_after_first_fed": mean(~fed & after),
+        "unfed_before_first_fed": mean(~fed & ~after),
+    }
+
+
+def plot_accuracy(args, curves, stack, out: Path) -> None:
+    """accuracy.png: metric AbsRel and delta1 over the clip for the curves
+    with a metric output (median over clips, interquartile band)."""
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(9, 7), sharex=True, constrained_layout=True
+    )
+    for k, c in enumerate(curves):
+        if not c.metric:
+            continue
+        color = _COLORS[k % len(_COLORS)]
+        absrel, d1 = stack(c.label, "abs_rel"), stack(c.label, "delta1")
+        x = np.arange(absrel.shape[1])
+        _band_line(ax1, x, absrel, color, c.label)
+        _band_line(ax2, x, d1, color, c.label)
+    ax1.set_ylabel("AbsRel  (metric, no alignment)")
+    ax2.set_ylabel("delta1")
+    ax2.set_xlabel("frame index")
+    for ax in (ax1, ax2):
+        if args.dropout_at is not None:
+            ax.axvline(args.dropout_at - 0.5, color="#374151", linewidth=0.8)
+        _shade_fed(ax, curves, len(x))
+        _style(ax)
+    ax1.set_title(
+        f"Metric accuracy on the scored pixels, ScanNet TAE clips, KV window {args.window}",
+        fontsize=9,
+    )
+    fig.savefig(out / "accuracy.png", dpi=150)
+    plt.close(fig)
+
+
 def _pearson(a: np.ndarray, b: np.ndarray) -> float:
     ok = np.isfinite(a) & np.isfinite(b)
     if ok.sum() < 3 or np.std(a[ok]) == 0 or np.std(b[ok]) == 0:
@@ -807,6 +1003,11 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
 
     rel = {c.label: stack(c.label, "rel_log_drift") for c in curves}
     absol = {c.label: stack(c.label, "abs_log_error") for c in curves}
+    n_frames = next(iter(rel.values())).shape[1]
+    # rows streamed before the accuracy columns existed have none
+    has_accuracy = "abs_rel" in header and any(c.metric for c in curves)
+    if has_accuracy:
+        plot_accuracy(args, curves, stack, out)
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(9, 7), sharex=True, constrained_layout=True
     )
@@ -837,8 +1038,15 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
             ax.axvline(
                 drop + args.window - 0.5, color="#9ca3af", linestyle=":", linewidth=1
             )
+        _shade_fed(ax, curves, n_frames)
         _style(ax)
     title = f"Scale drift, ScanNet TAE clips, KV window {args.window}"
+    schedule = shared_schedule(curves)
+    if schedule is not None:
+        scheduled = [c.label for c in curves if c.fed is not None]
+        # an always-fed or RGB-only curve of the same run is not on the schedule
+        who = "" if len(scheduled) == len(curves) else f" for {', '.join(scheduled)}"
+        title += f": sparse depth fed on the shaded frames only{who} (@fed:{schedule})"
     if drop is not None:
         title += (
             f": depth withheld from frame {drop} (solid line); no conditioned frame in "
@@ -868,7 +1076,7 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
     kept = [
         (k, c)
         for k, c in enumerate(curves)
-        if c.drop is None and (c.metric or c.is_cache_arm)
+        if not c.withholds and (c.metric or c.is_cache_arm)
     ]
     if len(kept) > 1:
         fig, (ax1, ax2) = plt.subplots(
@@ -900,10 +1108,28 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
                 "label": c.label,
                 "source": c.source,
                 "drop": c.drop,
+                "fed": c.fed,
                 "rel_median": band(rel[c.label])[0],
                 # base: not a metric model, so not an error it could avoid
                 "abs_median": band(absol[c.label])[0],
                 "metric": c.metric,
+                # |log s_t| by whether the frame had depth (a curve that takes
+                # none: every frame counts as fed)
+                "abs_error_by_feed": _fed_split(
+                    absol[c.label],
+                    c.fed_mask(n_frames) if c.takes_depth else np.ones(n_frames, bool),
+                ),
+                **(
+                    {
+                        "abs_rel_median": band(stack(c.label, "abs_rel"))[0],
+                        "delta1_median": band(stack(c.label, "delta1"))[0],
+                        "abs_rel_by_feed": _fed_split(
+                            stack(c.label, "abs_rel"), c.fed_mask(n_frames)
+                        ),
+                    }
+                    if has_accuracy and c.metric
+                    else {}
+                ),
             }
             for c in curves
         ],
@@ -1514,8 +1740,31 @@ def validate(args, curves, clip_len: int) -> None:
         raise ValueError(f"duplicate curve labels: {labels}")
     if args.window < 1 or args.ref_frames < 1:
         raise ValueError("--window and --ref-frames must be >= 1")
-    if args.experiment != "dropout" and any(c.drop is not None for c in curves):
-        raise ValueError("@DROP only applies to --experiment dropout")
+    if args.experiment != "dropout" and any(c.withholds for c in curves):
+        raise ValueError("@DROP / @fed: only apply to --experiment dropout")
+    for c in curves:
+        if c.fed is None:
+            continue
+        if not c.takes_depth or c.source == "promptda-hold":
+            raise ValueError(
+                f"{c.label}: @fed: needs a curve that takes sparse depth "
+                "(not base / a cache arm), and promptda-hold wants @DROP"
+            )
+        fed = c.fed_mask(clip_len)
+        if not fed.any() or fed.all():
+            raise ValueError(
+                f"{c.label}: @fed:{c.fed} feeds {int(fed.sum())} of the clip's "
+                f"{clip_len} frames; it must feed some and withhold some"
+            )
+    if any(c.is_cache_arm and c.ema is not None for c in curves):
+        # run_dropout streams a cache arm through its own loop: no fed depth
+        # reaches it, so there is nothing for the correction to read
+        raise ValueError("+ema does not apply to the cache arms (infinite_vggt, ovggt)")
+    if args.dropout_at is not None and any(c.fed is not None for c in curves):
+        raise ValueError("--dropout-at draws @DROP's lines; @fed: curves are shaded")
+    budget = getattr(args, "ovggt_budget", None)
+    if budget is not None and budget < 1:
+        raise ValueError("--ovggt-budget must be >= 1")
     if args.experiment != "dropout" and any(c.is_cache_arm for c in curves):
         raise ValueError(
             "cache-arm curves (infinite_vggt, ovggt) only apply to dropout"
@@ -1648,6 +1897,13 @@ def main() -> None:
     )
     ap.add_argument("--base-ckpt", default=DEFAULT_BASE)
     ap.add_argument("--max-clips", type=int, default=0, help="0 = all")
+    ap.add_argument(
+        "--ovggt-budget",
+        type=int,
+        default=None,
+        help="cache size in tokens of the `ovggt:<run>` curves (over all layers; "
+        "default: OVGGT's own 200,000). Not the `ovggt` baseline arm's",
+    )
     args = ap.parse_args()
     if args.replot is not None:
         if args.curve:
@@ -1690,7 +1946,7 @@ def main() -> None:
         # one copy per model: both PromptDA sources share one arm
         key = "promptda" if c.is_promptda else c.source
         if key not in loaded:
-            loaded[key] = load_curve_model(c, args.base_ckpt, device)
+            loaded[key] = load_curve_model(c, args.base_ckpt, device, args.ovggt_budget)
     models = {
         c.label: loaded["promptda" if c.is_promptda else c.source] for c in curves
     }

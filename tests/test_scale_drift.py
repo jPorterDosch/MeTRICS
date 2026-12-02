@@ -278,7 +278,7 @@ def test_dropout_summary_plots_the_scale_token_against_the_scene(tmp_path) -> No
     import argparse
 
     args = argparse.Namespace(ref_frames=2, dropout_at=4, window=3)
-    header = SD.header_for("dropout")
+    header = SD.header_for("dropout")[:9]  # before the accuracy columns
     rows = []
     for k, clip in enumerate(("c0", "c1", "c2", "c3")):
         scene = 0.5 + 0.2 * k  # the clip's scene scale; the readout is 0.1 above it
@@ -529,3 +529,115 @@ def test_ema_makes_base_a_depth_taking_curve() -> None:
     args.experiment = "dropout"
     with pytest.raises(ValueError):
         SD.validate(args, [SD.parse_curve("P=promptda+ema0.9")], 192)
+
+
+def test_fed_schedule_parses_ranges_and_periods() -> None:
+    assert SD.schedule_mask("2-4", 6).tolist() == [0, 0, 1, 1, 0, 0]
+    assert SD.schedule_mask("0-1,4-6", 6).tolist() == [1, 0, 0, 0, 1, 1]
+    assert SD.schedule_mask("every4x1", 9).tolist() == [1, 0, 0, 0, 1, 0, 0, 0, 1]
+    assert SD.schedule_mask("every4x2o3", 9).tolist() == [0, 0, 0, 1, 1, 0, 0, 1, 1]
+    assert SD.fed_runs(SD.schedule_mask("0-1,4-6", 6)) == [(0, 1), (4, 6)]
+    for bad in ("", "4-2", "3-3", "every4x4", "every0x1", "5", "a-b", "2-4,"):
+        with pytest.raises(ValueError):
+            SD.parse_schedule(bad)
+
+
+def test_parse_curve_reads_a_fed_schedule_and_drop_is_its_special_case() -> None:
+    c = SD.parse_curve("Late=/runs/abc@fed:30-50+ema0.9")
+    assert (c.source, c.drop, c.fed, c.ema) == ("/runs/abc", None, "30-50", 0.9)
+    assert c.withholds and c.fed_mask(60).sum() == 20 and not c.fed_mask(60)[0]
+    drop = SD.parse_curve("Drop=/runs/abc@20")
+    assert drop.fed is None and drop.withholds
+    assert np.array_equal(drop.fed_mask(40), SD.schedule_mask("0-20", 40))
+    assert not SD.parse_curve("Fed=/runs/abc").withholds
+    with pytest.raises(ValueError):
+        SD.parse_curve("x=/runs/abc@fed:nonsense")
+    # the frames s_ref is taken over
+    assert SD.reference_frames(drop, 40, 20).tolist() == list(range(20))
+    assert SD.reference_frames(c, 60, 20).tolist() == list(range(30, 50))
+    early = SD.parse_curve("x=/runs/abc@fed:0-30")
+    assert SD.reference_frames(early, 60, 20).tolist() == list(range(20))
+    # a long late run: its first --ref-frames, not the drift it is measured against
+    long_late = SD.parse_curve("x=/runs/abc@fed:30-500")
+    assert SD.reference_frames(long_late, 192, 20).tolist() == list(range(30, 50))
+
+
+def test_withhold_frames_follows_the_schedule() -> None:
+    views = [
+        {
+            "sparse_depth": torch.full((1, 4, 4), 2.0),
+            "sparse_depth_mask": torch.ones((1, 4, 4), dtype=torch.bool),
+        }
+        for _ in range(6)
+    ]
+    SD.withhold_frames(views, SD.schedule_mask("2-4", 6))
+    kept = [bool(v["sparse_depth_mask"].all()) for v in views]
+    assert kept == [False, False, True, True, False, False]
+    assert float(views[0]["sparse_depth"].abs().max()) == 0.0
+
+
+def test_drift_reference_can_be_a_late_fed_run() -> None:
+    s = np.array([4.0, 4.0, 2.0, 2.0, 2.0, 1.0])
+    rel, absolute = SD.drift_rows(s, np.arange(2, 5))
+    assert np.allclose(rel, np.abs(np.log(s / 2.0)))
+    assert np.allclose(absolute, np.abs(np.log(s)))
+    assert np.allclose(SD.drift_rows(s, 2)[0], np.abs(np.log(s / 4.0)))
+
+
+def test_frame_accuracy_is_metric_and_ignores_unscored_pixels() -> None:
+    gt = np.full((2, 4, 4), 2.0)
+    pred = np.full((2, 4, 4), 2.2)  # 10% too far everywhere
+    pred[1, 0, 0] = 100.0  # an unscored outlier
+    scored = np.ones_like(gt, bool)
+    scored[1, 0, 0] = False
+    absrel, d1 = SD.frame_accuracy(pred, gt, scored)
+    assert np.allclose(absrel, 0.1) and np.allclose(d1, 1.0)
+    assert np.isnan(SD.frame_accuracy(pred, gt, np.zeros_like(scored))[0]).all()
+
+
+def test_validate_checks_fed_schedules() -> None:
+    import argparse
+
+    args = dict(experiment="dropout", window=8, ref_frames=20, dropout_at=None)
+    ok = [SD.parse_curve("Late=/runs/x@fed:30-50"), SD.parse_curve("Fed=/runs/x")]
+    SD.validate(argparse.Namespace(**args), ok, 192)
+    for curves, change in (
+        ([SD.parse_curve("Base=base@fed:30-50")], {}),  # takes no depth
+        ([SD.parse_curve("Hold=promptda-hold@fed:30-50")], {}),
+        ([SD.parse_curve("All=/runs/x@fed:0-192")], {}),  # withholds nothing
+        ([SD.parse_curve("None=/runs/x@fed:500-600")], {}),  # past the clip
+        ([SD.parse_curve("Cache=ovggt+ema0.9")], {}),  # no depth reaches a cache arm
+        (ok, {"dropout_at": 20}),  # @DROP's plot lines
+        (ok, {"experiment": "step"}),
+        (ok, {"ovggt_budget": 0}),
+    ):
+        with pytest.raises(ValueError):
+            SD.validate(argparse.Namespace(**{**args, **change}), curves, 192)
+
+
+def test_dropout_summary_splits_error_by_feed_and_plots_accuracy(tmp_path) -> None:
+    import argparse
+
+    args = argparse.Namespace(ref_frames=2, dropout_at=None, window=3)
+    header = SD.header_for("dropout")
+    late = SD.parse_curve("Late=/runs/x@fed:2-4")
+    fed = late.fed_mask(8)
+    rows = []
+    for clip in ("c0", "c1"):
+        for i in range(8):
+            # exact while fed, 0.2 off afterwards, 0.5 off before any depth
+            a = 0.0 if fed[i] else (0.2 if i > 2 else 0.5)
+            rows.append(
+                ("Late", clip, i, np.exp(a), a, a, 1.0, np.nan, np.nan, a, 1.0 - a)
+            )
+    summary = SD.summarize_dropout(args, [late], header, rows, tmp_path)
+    (curve,) = summary["curves"]
+    assert curve["fed"] == "2-4" and curve["drop"] is None
+    split = curve["abs_error_by_feed"]
+    assert np.isclose(split["fed"], 0.0)
+    assert np.isclose(split["unfed_after_first_fed"], 0.2)
+    assert np.isclose(split["unfed_before_first_fed"], 0.5)
+    assert np.isclose(curve["abs_rel_by_feed"]["unfed_after_first_fed"], 0.2)
+    assert len(curve["abs_rel_median"]) == 8
+    assert (tmp_path / "accuracy.png").stat().st_size > 0
+    assert (tmp_path / "scale_drift.png").stat().st_size > 0
