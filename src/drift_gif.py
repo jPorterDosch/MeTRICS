@@ -10,7 +10,7 @@ stops. Two rows per frame:
           too far): a scale drift is a uniform tint, a structure error a
           pattern. The caption carries the frame's median scale error.
 
-Curves are scale_drift.py's `LABEL=SOURCE[@DROP][+emaALPHA]`, streamed the
+Curves are scale_drift.py's `LABEL=SOURCE[@DROP | @fed:SCHEDULE][+emaALPHA]`, streamed the
 same way (KV window --window, dropout from frame DROP, the benchmark's 5%
 draw). Needs a GPU; one clip takes about a minute per curve.
 
@@ -41,7 +41,7 @@ from scale_drift import (
     curve_depth,
     load_curve_model,
     parse_curve,
-    withhold_depth,
+    withhold_frames,
 )
 
 
@@ -79,7 +79,7 @@ def render_clip(seq, spec, bench, curves, models, args, device, out_dir: Path) -
         curve_views = [dict(v) for v in views]
         model, amp = models[curve.label]
         if curve.takes_depth:
-            withhold_depth(curve_views, curve.drop)
+            withhold_frames(curve_views, curve.fed_mask(len(views)))
         pred = curve_depth(curve, model, curve_views, args.window, amp)
         preds[curve.label] = model_to_gt(pred, (H, W), box)
         # the fed mask after this curve's dropout, on the GT grid, for the bottom row
@@ -144,7 +144,10 @@ def render_clip(seq, spec, bench, curves, models, args, device, out_dir: Path) -
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
-        "--curve", action="append", required=True, help="LABEL=SOURCE[@DROP][+emaALPHA]"
+        "--curve",
+        action="append",
+        required=True,
+        help="LABEL=SOURCE[@DROP | @fed:SCHEDULE][+emaALPHA]",
     )
     ap.add_argument(
         "--clip",
@@ -170,6 +173,9 @@ def main() -> None:
     args = ap.parse_args()
 
     curves = [parse_curve(c) for c in args.curve]
+    for c in curves:
+        if c.fed is not None and not c.takes_depth:
+            raise ValueError(f"{c.label}: @fed: needs a curve that takes sparse depth")
     bench = BenchmarkCfg()
     spec = SPECS[DATASET]
     seqs = {
