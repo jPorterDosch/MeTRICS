@@ -978,26 +978,19 @@ def train_loop(
                 mae_recon = (
                     conditioner.pop_aux_loss() if conditioner is not None else None
                 )
-                already_backprop = result.get("already_backprop", False)
-                if mae_recon is not None and not already_backprop:
+                if mae_recon is not None:
                     loss = loss + mcfg.depth_cond.mae_recon_weight * mae_recon
                     details["mae_recon"] = mae_recon.detach()
                 if st.enabled and st.readout is not ScaleReadout.NONE:
-                    if already_backprop:
-                        raise RuntimeError(
-                            "the scale readout loss needs the loss before backprop"
-                        )
-                    # the target reads the clip from frame 0, not the chunk
+                    # the chunk's predictions against the whole clip's views:
+                    # the target at frame t reads frames 0..t (`start` is the
+                    # chunk's first frame in the clip)
                     readout = scale_readout_loss(
-                        result["pred"], batch, st.target, start
+                        result["pred"], batch, st.target, first_frame=start
                     )
                     loss = loss + st.readout_weight * readout
                     details["scale_readout"] = readout.detach()
                 if mcfg.ray_head.enabled:
-                    if already_backprop:
-                        raise RuntimeError(
-                            "the ray direction loss needs the loss before backprop"
-                        )
                     rays = ray_direction_loss(
                         result["pred"], result["views"], unwrapped_model.patch_size
                     )
@@ -1010,14 +1003,13 @@ def train_loop(
                         loss_details[name] = val  # not a scalar: the last chunk's
                     else:
                         loss_details[name] = loss_details.get(name, 0.0) + share * val
-                if not already_backprop:
-                    loss_scaler(
-                        loss * share,
-                        optimizer,
-                        parameters=model.parameters(),
-                        update_grad=start + chunk >= S,
-                        clip_grad=1.0,
-                    )
+                loss_scaler(
+                    loss * share,
+                    optimizer,
+                    parameters=model.parameters(),
+                    update_grad=start + chunk >= S,
+                    clip_grad=1.0,
+                )
                 del loss, result
             optimizer.zero_grad()
 
@@ -1717,10 +1709,10 @@ def main(cfg: FinetuneDepthCfg) -> None:
         )
 
     chunk, clip = mcfg.train.bptt_chunk, cfg.train_dataset.num_views
-    if chunk is not None and (chunk >= clip or clip % chunk):
+    if chunk is not None and (chunk >= clip or clip % chunk == 1):
         raise ValueError(
             f"train.bptt_chunk {chunk} must be shorter than the {clip}-frame clips "
-            "and divide them (a one-frame last chunk has no temporal loss)"
+            "and not leave a one-frame last chunk (it has no temporal loss)"
         )
 
     manifest = build_manifest(cfg)

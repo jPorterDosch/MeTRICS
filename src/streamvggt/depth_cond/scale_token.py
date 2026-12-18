@@ -98,14 +98,19 @@ def scale_readout_loss(
     preds: list[dict],
     views: list[dict],
     target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
-    start: int = 0,
+    first_frame: int = 0,
 ) -> torch.Tensor:
     """Mean |readout_t - running_log_scale_t| over the frames and clips with a
-    target (zero loss if none has one). `preds` are those of the frames from
-    `start` on (one chunk of the clip, train.bptt_chunk); `views` is the clip
-    from frame 0, since the target is a statistic of every frame so far."""
+    target (zero loss if none has one).
+
+    `views` is always the whole clip, from its frame 0. `preds` may cover only
+    part of it (one chunk, train.bptt_chunk): the frames first_frame,
+    first_frame + 1, ... The whole clip is needed either way, because frame
+    t's target is a statistic of the GT depth of frames 0..t, so a chunk's
+    targets depend on the frames before the chunk."""
     s = torch.stack([p["scale_log"] for p in preds], dim=1)  # [B, len(preds)]
-    target = running_log_scale(views[: start + len(preds)], target)[:, start:]
+    last = first_frame + len(preds)
+    target = running_log_scale(views[:last], target)[:, first_frame:]
     target = target.to(device=s.device, dtype=s.dtype)
     keep = torch.isfinite(target)
     if not keep.any():

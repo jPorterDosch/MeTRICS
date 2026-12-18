@@ -357,7 +357,6 @@ def test_chunked_forward_is_the_unbroken_stream_with_the_gradient_cut(monkeypatc
     carry, parts = {}, []
     for a in range(0, 6, 2):
         parts.append(m(fs[a : a + 2], carry=carry))
-        assert carry["frame"] == a + 2
         assert not carry["scale_prev"].requires_grad
         assert not any(x.requires_grad for kv in carry["past_kv"] for x in kv)
         assert carry["past_kv"][0][0].shape[2] == 2  # the window, not the clip
@@ -394,6 +393,11 @@ def test_readout_loss_of_the_chunks_adds_up_to_the_clips():
             scale_readout_loss(preds[a : a + 2], views, target, a) for a in (0, 2, 4)
         ]
         assert torch.isclose(whole, sum(parts) / 3)
+        # a clip that is not a multiple of the chunk: a shorter last chunk
+        uneven = [
+            scale_readout_loss(preds[a : a + 4], views, target, a) for a in (0, 4)
+        ]
+        assert torch.isclose(whole, (4 * uneven[0] + 2 * uneven[1]) / 6)
 
 
 # ---------------------------------------------------------------------------

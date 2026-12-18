@@ -52,7 +52,7 @@
 # clips of truncated backpropagation (CLIP below) and their own clip-length
 # controls: arms 0 and 2 on the same clips.
 #
-# CLIP=<frames> (a multiple of 16; unset: the 16-frame recipe above) trains any
+# CLIP=<frames> (unset: the 16-frame recipe above) trains any
 # arm on longer clips by truncated backpropagation through time
 # (train.bptt_chunk 16: a backward pass per 16 frames, the cache and the scale
 # state carried across detached, one optimizer step per clip; memory stays
@@ -61,7 +61,18 @@
 # so the frames shown, and roughly the wall clock, are those of the 16-frame
 # arms, at 16/CLIP as many optimizer steps.
 #
-#   CLIP=64 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
+# HIGHRES=0 leaves ARKitScenes high-res out of the training mixture (the
+# validation sets are unchanged). Its loader refuses clips of more than 32
+# frames (arkitscenes.PARTITION_MIN_FRAMES: a scene is high-res if it has a
+# laser-GT run of 32 frames, and nothing says it has a longer one), so
+# CLIP > 32 implies HIGHRES=0; the 16-frame controls of a long-clip arm set it
+# too, so that the two differ in the clip length alone. The other four
+# datasets keep their epoch sizes. Scenes with a clip of 128 frames at stride
+# 1 (2026-12-18, jobs 6802086-89, eval_jd/clip_length_2026-12-18): ScanNet
+# 1199, ARKitScenes low-res 4135, TartanAir 369, ScanNet++ 143 (228 at 16).
+#
+#   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
+#   HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
 #
 # Every arm: the conv-stem encoder (PREFILL_CONV, the encoder sweep's best,
 # 960e8e2d2bc2b5cc, no edge loss), token injection, LoRA, tube-mask sparsity,
@@ -152,15 +163,9 @@
 set -euo pipefail
 
 CLIP=${CLIP:-16}
-[ $((CLIP % 16)) = 0 ] || { echo "[fatal] CLIP=$CLIP is not a multiple of 16"; exit 1; }
-LONG=()
-if [ "$CLIP" != 16 ]; then
-    LONG=(--train-dataset.num-views "$CLIP" --train.bptt-chunk 16
-          --train.depth-dropout-last-start $((CLIP / 2 - 1))
-          --train-dataset.epoch-size $((1125 * 16 / CLIP)) $((1125 * 16 / CLIP))
-                                     $((1125 * 16 / CLIP)) $((750 * 16 / CLIP))
-                                     $((375 * 16 / CLIP)))
-fi
+HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
+[ "$CLIP" -le 32 ] || [ "$HIGHRES" = 0 ] \
+    || { echo "[fatal] ARKitScenes high-res has no clips of $CLIP frames (HIGHRES=0)"; exit 1; }
 
 ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
            token_rec_fact_frame_median token_rec_fact_p90
@@ -199,6 +204,25 @@ BENCH_ROOT=${BENCH_ROOT:-/lustre/isaac24/proj/UTK0516/metrics_data/eval_jd/bench
 BENCH_ARGS=()
 [ "$BENCH" = 1 ] && BENCH_ARGS=(--bench.enabled --bench.root "$BENCH_ROOT")
 mkdir -p "$CKPT_DIR" "$REPO/logs"
+
+# overrides of the 16-frame, five-dataset recipe in the command below (the
+# last occurrence of a flag wins)
+LONG=()
+if [ "$CLIP" != 16 ]; then
+    LONG+=(--train-dataset.num-views "$CLIP" --train.bptt-chunk 16
+           --train.depth-dropout-last-start $((CLIP / 2 - 1)))
+fi
+EPOCH=($((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((750 * 16 / CLIP)))
+if [ "$HIGHRES" = 1 ]; then
+    LONG+=(--train-dataset.epoch-size "${EPOCH[@]}" $((375 * 16 / CLIP)))
+else
+    LONG+=(--train-dataset.root "$REBUILT/processed_scannetpp" "$DATA/processed_tartanair"
+                                "$DATA/processed_scannet" "$ARKIT_OUT/processed_arkitscenes"
+           --train-dataset.dataset SCANNETPP TARTANAIR SCANNET ARKITSCENES_LOWRES
+           --train-dataset.stride-range 1 1 1 1 1 1 1 1
+           --train-dataset.epoch-size "${EPOCH[@]}"
+           --train-dataset.highres-root None None None "$ARKIT_OUT/processed_arkitscenes_highres")
+fi
 
 # environment identical to train_all_datasets.sh (see its comments)
 export PATH=/nfs/home/jdosch1/.pyenv/versions/3.11.13/envs/metrics/bin:$PATH

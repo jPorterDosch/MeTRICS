@@ -255,8 +255,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         windowed training forward, whose losses and validation read depth only.
         carry: a dict that makes this call one chunk of a longer stream
         (truncated backpropagation through time, depth_cond train.bptt_chunk).
-        Non-empty: the stream resumes from the KV cache, scale state and frame
-        count a previous call left in it. On return it holds this call's,
+        Non-empty: the stream resumes from the KV cache and scale state a
+        previous call left in it. On return it holds this call's,
         DETACHED: the next chunk sees the same values as an unbroken pass, and
         its gradient stops at the boundary. depth_only streams only (the
         camera head's own cache is not carried).
@@ -282,10 +282,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         all_ress = []
         processed_frames = []
         scale_prev = None
-        first = 0  # this call's first frame, counted from the stream's start
         if carry:
             past_key_values, scale_prev = carry["past_kv"], carry["scale_prev"]
-            first = carry["frame"]
 
         # CUDA events rather than a per-frame synchronize(): they are enqueued on
         # the stream like kernels, so the CPU keeps running ahead and the loop we
@@ -318,7 +316,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                 images,
                 past_key_values=past_key_values,
                 use_cache=True,
-                past_frame_idx=first + i,
+                past_frame_idx=i,
                 patch_tokens=patch_tokens_list[i] if patch_tokens_list is not None else None,
                 injected_patch_feats=token_feats,
                 scale_prev=scale_prev,
@@ -404,7 +402,6 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                 for kv in past_key_values
             ]
             carry["scale_prev"] = None if scale_prev is None else scale_prev.detach()
-            carry["frame"] = first + len(frames)
 
         output = StreamVGGTOutput(ress=all_ress, views=processed_frames)
         return output

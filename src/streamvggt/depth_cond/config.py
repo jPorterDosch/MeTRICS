@@ -422,8 +422,9 @@ class TrainCondCfg:
     # cache and the scale state cross a chunk boundary detached, and the
     # optimizer steps once per clip. The forward pass is that of the unbroken
     # clip, so memory stays that of one chunk whatever the clip length. None:
-    # one backward pass over the whole clip. Needs train.window; the clip
-    # length must be a multiple of it (checked in finetune_depth.main).
+    # one backward pass over the whole clip. Needs train.window. The clip
+    # need not be a multiple of it: the last chunk is whatever is left, but
+    # not a single frame, which has no temporal loss (finetune_depth.main).
     bptt_chunk: int | None = None
     # Probability that a training clip loses its sparse depth on some frames
     # (scale_token.withhold_depth; training batches only); the other
