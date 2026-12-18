@@ -417,9 +417,10 @@ class TrainCondCfg:
     # clips of 10 frames and the parallel forward nothing is ever evicted,
     # which is the regime a recurrent scale token exists for.
     window: int | None = None
-    # Probability that a training clip loses its sparse depth from a random
-    # frame on (scale_token.withhold_depth_tail; training batches only). Every
-    # training clip is otherwise fed on every frame, so nothing ever asks the
+    # Probability that a training clip loses its sparse depth on some frames
+    # (scale_token.withhold_depth; training batches only); the other
+    # 1 - depth_dropout_p of the clips stay fed on every frame, whatever
+    # depth_dropout_kinds lists. Without dropout nothing ever asks the
     # model to hold a scale without measurements -- the dropout the scale
     # token exists for.
     depth_dropout_p: float = 0.0
@@ -429,12 +430,15 @@ class TrainCondCfg:
     # persistent scale state is for -- so an early start trains it on more
     # frames (16-frame clips, W 8: start <= 7 leaves 8 - start such frames).
     depth_dropout_last_start: int | None = None
-    # Dropout shapes a cut clip draws from, uniformly (DepthDropout). TAIL
-    # alone is the 2026-11 recipe, draw for draw; depth_dropout_last_start
-    # applies to TAIL only.
+    # Dropout shapes a cut clip draws from (DepthDropout). TAIL alone is the
+    # 2026-11 recipe, draw for draw; depth_dropout_last_start applies to TAIL
+    # only.
     depth_dropout_kinds: list[DepthDropout] = field(
         default_factory=lambda: [DepthDropout.TAIL]
     )
+    # Relative frequency of each entry of depth_dropout_kinds among the cut
+    # clips (need not sum to 1); None: uniform.
+    depth_dropout_weights: list[float] | None = None
     # Output heads to fully unfreeze during fine-tuning, in BOTH injection
     # arms (the arms stay comparable because this knob is part of the hashed
     # manifest). The pretrained heads must be free to move for the output to
@@ -454,6 +458,17 @@ class TrainCondCfg:
         self.depth_dropout_kinds = [DepthDropout(k) for k in self.depth_dropout_kinds]
         if not self.depth_dropout_kinds:
             raise ValueError("train.depth_dropout_kinds must name at least one kind")
+        w = self.depth_dropout_weights
+        if w is not None and (
+            len(w) != len(self.depth_dropout_kinds)
+            or not all(math.isfinite(x) and x >= 0 for x in w)
+            or sum(w) <= 0
+        ):
+            raise ValueError(
+                "train.depth_dropout_weights needs one finite weight >= 0 per entry "
+                f"of depth_dropout_kinds, not all zero; got {w} for "
+                f"{[k.value for k in self.depth_dropout_kinds]}"
+            )
         if self.window is not None and self.window < 1:
             raise ValueError(f"train.window must be >= 1 or None, got {self.window}")
         if (

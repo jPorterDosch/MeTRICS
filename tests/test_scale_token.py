@@ -518,6 +518,22 @@ def test_dropout_kinds_zero_exactly_the_unfed_frames():
     assert cfg.depth_dropout_kinds == [DepthDropout.GAP, DepthDropout.LATE]
 
 
+def test_dropout_weights_set_each_kinds_frequency():
+    kinds = [DepthDropout.LATE, DepthDropout.GAP]  # LATE alone leaves frame 0 unfed
+    torch.manual_seed(0)
+    for weights, share in (([1, 0], 1.0), ([0, 1], 0.0), ([3, 1], 0.75), (None, 0.5)):
+        v = _sparse_views(2000, 16)
+        assert withhold_depth(v, 1.0, kinds, None, weights) == 2000
+        late = float((~v[0]["sparse_depth_mask"][:, 0, 0]).float().mean())
+        assert abs(late - share) < 0.05
+    for bad in ([1.0], [0.0, 0.0], [-1.0, 2.0], [float("nan"), 1.0]):
+        with pytest.raises(ValueError):
+            TrainCondCfg(
+                depth_dropout_kinds=kinds, depth_dropout_weights=bad
+            ).validate()
+    TrainCondCfg(depth_dropout_kinds=kinds, depth_dropout_weights=[3, 1]).validate()
+
+
 def test_readout_targets_frame_median_and_p90():
     # frame 0: four pixels at 1 m; frame 1: four at 4 m
     views = [

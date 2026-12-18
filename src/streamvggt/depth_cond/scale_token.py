@@ -88,6 +88,7 @@ def _log_quantile(views: list[dict], q: float, running: bool) -> torch.Tensor:
         q_bin = torch.where(
             reached, torch.arange(_NBINS, device=depth.device), _NBINS
         ).amin(1)
+        # + 0.5: the bin's centre (q_bin is an index, unrelated to q)
         value = _LOG_LO + (q_bin.float() + 0.5) * _LOG_STEP
         out.append(torch.where(count > 0, value, torch.full_like(value, float("nan"))))
     return torch.stack(out, dim=1)
@@ -164,11 +165,13 @@ def withhold_depth(
     p: float,
     kinds: list[DepthDropout],
     last_start: int | None = None,
+    weights: list[float] | None = None,
 ) -> int:
     """With probability `p` per clip, remove its sparse depth on the frames a
-    dropout shape drawn uniformly from `kinds` leaves unfed (zero depth and a
-    zero mask, as withhold_depth_tail, which a TAIL-only list still is, draw
-    for draw). In place; returns the number of clips cut."""
+    dropout shape drawn from `kinds` leaves unfed (zero depth and a zero mask,
+    as withhold_depth_tail, which a TAIL-only list still is, draw for draw).
+    `weights`: each kind's relative frequency (None: uniform). In place;
+    returns the number of clips cut."""
     kinds = [DepthDropout(k) for k in kinds]
     if kinds == [DepthDropout.TAIL]:
         return withhold_depth_tail(views, p, last_start)
@@ -183,8 +186,11 @@ def withhold_depth(
     device = views[0]["sparse_depth"].device
     cut = torch.rand(B, device=device) < p
     fed = torch.ones(B, S, dtype=torch.bool, device=device)
+    freq = torch.tensor(
+        weights or [1.0] * len(kinds), dtype=torch.float32, device=device
+    )
     for b in cut.nonzero().flatten().tolist():
-        kind = kinds[int(torch.randint(len(kinds), (1,), device=device))]
+        kind = kinds[int(torch.multinomial(freq, 1))]
         fed[b] = _fed_frames(kind, S, last_start, device)
     for t, view in enumerate(views):
         keep = fed[:, t, None, None]

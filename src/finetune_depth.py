@@ -937,6 +937,7 @@ def train_loop(
                 mcfg.train.depth_dropout_p,
                 mcfg.train.depth_dropout_kinds,
                 mcfg.train.depth_dropout_last_start,
+                mcfg.train.depth_dropout_weights,
             )
 
             epoch_f = epoch + data_iter_step / len(data_loader)

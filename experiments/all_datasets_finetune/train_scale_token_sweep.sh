@@ -34,6 +34,24 @@
 #                                             through attention to the cached
 #                                             K/V (multi-hop, as every token
 #                                             in every arm does)
+#    4   as arm 2, readout target FRAME_MEDIAN_LOG (frame t's own median)
+#    5   as arm 2, readout target P90_LOG (running 90th percentile)
+#    6   as arm 0, mixed dropout kinds
+#    7   as arm 2, mixed dropout kinds
+#
+# Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
+# the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
+#
+# Arms 6-7 (2026-12-18) draw each cut clip's dropout shape from TAIL, LATE, GAP
+# and PERIODIC (train.depth_dropout_kinds) at equal weight
+# (train.depth_dropout_weights); half the clips still keep depth on every
+# frame, as in every arm. DO NOT RUN THEM ON 16-FRAME CLIPS: PERIODIC then has
+# a period of at most 8 frames, so the window always holds a fed frame, and
+# the frames per cut clip whose fed frames have all left the window fall from
+# 4.0 (TAIL alone) to 1.6 on average (simulated draws). They are for the long
+# clips of truncated backpropagation, which also need a later
+# --train.depth-dropout-last-start (7 is tuned to 16 frames) and their own
+# clip-length controls: arms 0 and 2 on the same clips.
 #
 # Every arm: the conv-stem encoder (PREFILL_CONV, the encoder sweep's best,
 # 960e8e2d2bc2b5cc, no edge loss), token injection, LoRA, tube-mask sparsity,
@@ -100,6 +118,9 @@
 #   sbatch --array=0-3 experiments/all_datasets_finetune/train_scale_token_sweep.sh
 #   REPO=<worktree> sbatch --array=0-3 ...   # before the branch is merged
 #   REPO=<worktree> sbatch --array=1-3 ...   # the median-target rerun of the token arms
+#   BENCH=0 REPO=<worktree> sbatch --array=4,5 ...   # the readout-target ablation
+#                             (BENCH=0: the end-of-run benchmark overran the
+#                             3-day limit in both earlier passes)
 #
 # Extra arguments go to finetune_depth.py after the ones above (the last
 # occurrence of a flag wins), e.g. a smoke run of two arms, a few steps each:
@@ -120,13 +141,21 @@
 
 set -euo pipefail
 
-ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux)
+ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
+           token_rec_fact_frame_median token_rec_fact_p90
+           window_ctrl_mixed token_rec_fact_mixed)
 COMMON="--depth-cond.encoder PREFILL_CONV --train.window 8 --train-dataset.num-views 16 --train.depth-dropout-p 0.5 --train.depth-dropout-last-start 7"
+FACT="--scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
+MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-weights 1 1 1 1"
 ARM_FLAGS=(
     "$COMMON --scale-token.no-enabled"
     "$COMMON --scale-token.enabled --scale-token.recurrent --scale-token.readout AUX"
     "$COMMON --scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
     "$COMMON --scale-token.enabled --scale-token.no-recurrent --scale-token.readout AUX"
+    "$COMMON $FACT --scale-token.target FRAME_MEDIAN_LOG"
+    "$COMMON $FACT --scale-token.target P90_LOG"
+    "$COMMON $MIXED --scale-token.no-enabled"
+    "$COMMON $MIXED $FACT"
 )
 
 REPO=${REPO:-/nfs/home/jdosch1/brown-visual-computing/MeTRICS}  # a worktree before merge
