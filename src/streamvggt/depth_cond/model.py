@@ -397,6 +397,10 @@ class MetricStreamVGGT(nn.Module):
             patch_tokens_list=patch_list,
         )
 
+    # KV cache window of inference(), in frames; None = unbounded. Set by the
+    # caller that streams (bench_eval --bench.window), not part of the config.
+    inference_window: int | None = None
+
     def inference(
         self,
         frames: list[dict],
@@ -450,6 +454,7 @@ class MetricStreamVGGT(nn.Module):
             depth_token_feats_list=token_list,
             depth_head_residuals_list=residual_list,
             frame_times_ms=frame_times_ms,
+            window=self.inference_window,
         )
         # the backbone's own sync has already resolved these events. It appended
         # one entry per frame, so fold conditioning onto the matching rows rather

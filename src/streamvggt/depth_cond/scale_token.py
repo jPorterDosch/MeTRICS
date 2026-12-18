@@ -11,11 +11,17 @@ import math
 
 import torch
 
-from .config import ScaleTarget
+from .config import DepthDropout, ScaleTarget
 
-# running-median histogram over log depth: 1 mm .. 1 km in 0.005 log steps
+# quantile histogram over log depth: 1 mm .. 1 km in 0.005 log steps
 _LOG_LO, _LOG_HI, _LOG_STEP = math.log(1e-3), math.log(1e3), 0.005
 _NBINS = int(round((_LOG_HI - _LOG_LO) / _LOG_STEP))
+# target -> (quantile of the log depth, over frames 0..t rather than frame t)
+_QUANTILE = {
+    ScaleTarget.MEDIAN_LOG: (0.5, True),
+    ScaleTarget.FRAME_MEDIAN_LOG: (0.5, False),
+    ScaleTarget.P90_LOG: (0.9, True),
+}
 
 
 def _gt_depth(view: dict) -> tuple[torch.Tensor, torch.Tensor]:
@@ -37,11 +43,13 @@ def running_log_scale(
     the scale of the scene the stream has shown so far (causal: frame t's
     target never reads a later frame). It settles as the clip goes on, the
     time-invariant part as opposed to the per-frame structure. NaN until a
-    clip's first valid pixel. `target` picks the statistic (ScaleTarget):
-    the median log depth over all valid pixels so far (a running histogram,
-    exact to 0.005 in log space), or the log of the mean depth."""
-    if ScaleTarget(target) is ScaleTarget.MEDIAN_LOG:
-        return _running_median_log(views)
+    clip's first valid pixel. `target` picks the statistic (ScaleTarget): a
+    quantile of the log depth (a histogram, exact to 0.005 in log space) over
+    all valid pixels so far -- or, for FRAME_MEDIAN_LOG, of frame t alone --
+    or the log of the mean depth."""
+    target = ScaleTarget(target)
+    if target in _QUANTILE:
+        return _log_quantile(views, *_QUANTILE[target])
     total, count, out = 0.0, 0, []
     for view in views:
         depth, valid = _gt_depth(view)
@@ -60,31 +68,28 @@ def running_log_scale(
     return torch.stack(out, dim=1)
 
 
-def _running_median_log(views: list[dict]) -> torch.Tensor:
-    """[B, S] median of log GT depth over every valid pixel of frames 0..t,
-    from a per-clip histogram accumulated frame by frame (exact to the bin
-    width; a depth outside 1 mm .. 1 km lands in the end bins)."""
+def _log_quantile(views: list[dict], q: float, running: bool) -> torch.Tensor:
+    """[B, S] the q-quantile of log GT depth over every valid pixel of frames
+    0..t (`running`) or of frame t alone, from a per-clip histogram (exact to
+    the bin width; a depth outside 1 mm .. 1 km lands in the end bins)."""
     hist, out = None, []
     for view in views:
         depth, valid = _gt_depth(view)
         B = depth.shape[0]
-        if hist is None:
+        if hist is None or not running:
             hist = torch.zeros(B, _NBINS, dtype=torch.float64, device=depth.device)
         logd = torch.log(depth.float().clamp(min=1e-6))
         idx = ((logd - _LOG_LO) / _LOG_STEP).floor().long().clamp(0, _NBINS - 1)
         for b in range(B):
             hist[b] += torch.bincount(idx[b][valid[b]], minlength=_NBINS).double()
         count = hist.sum(1)
-        # first bin whose cumulative count reaches half: the median's bin
-        half = (count / 2).unsqueeze(1)
-        reached = hist.cumsum(1) >= half
-        median_bin = torch.where(
+        # first bin whose cumulative count reaches q of the total
+        reached = hist.cumsum(1) >= (count * q).unsqueeze(1)
+        q_bin = torch.where(
             reached, torch.arange(_NBINS, device=depth.device), _NBINS
         ).amin(1)
-        median = _LOG_LO + (median_bin.float() + 0.5) * _LOG_STEP
-        out.append(
-            torch.where(count > 0, median, torch.full_like(median, float("nan")))
-        )
+        value = _LOG_LO + (q_bin.float() + 0.5) * _LOG_STEP
+        out.append(torch.where(count > 0, value, torch.full_like(value, float("nan"))))
     return torch.stack(out, dim=1)
 
 
@@ -125,6 +130,66 @@ def withhold_depth_tail(
             continue
         view = views[t]
         keep = ~drop[:, None, None]
+        view["sparse_depth"] = view["sparse_depth"] * keep
+        view["sparse_depth_mask"] = view["sparse_depth_mask"] & keep
+    return int(cut.sum())
+
+
+def _fed_frames(
+    kind: DepthDropout, S: int, last_start: int | None, device
+) -> torch.Tensor:
+    """[S] bool, the frames one cut clip keeps its sparse depth on. The draws
+    scale with the clip length S; every kind feeds at least one frame and
+    withholds at least one."""
+
+    def draw(lo: int, hi: int) -> int:  # uniform in [lo, hi]
+        return int(torch.randint(lo, hi + 1, (1,), device=device))
+
+    t = torch.arange(S, device=device)
+    if kind is DepthDropout.TAIL:
+        return t < draw(1, S - 1 if last_start is None else min(last_start, S - 1))
+    if kind is DepthDropout.LATE:  # at least half the clip follows the first depth
+        return t >= draw(1, S // 2)
+    if kind is DepthDropout.GAP:
+        a = draw(1, max(1, S // 4))
+        b = draw(a + S // 2, S - 1)
+        return (t < a) | (t >= b)
+    period = draw(min(4, S - 1), max(4, S // 2))
+    offset = draw(0, min(period, S) - 1)
+    return (t >= offset) & ((t - offset) % period < draw(1, max(1, period // 4)))
+
+
+def withhold_depth(
+    views: list[dict],
+    p: float,
+    kinds: list[DepthDropout],
+    last_start: int | None = None,
+) -> int:
+    """With probability `p` per clip, remove its sparse depth on the frames a
+    dropout shape drawn uniformly from `kinds` leaves unfed (zero depth and a
+    zero mask, as withhold_depth_tail, which a TAIL-only list still is, draw
+    for draw). In place; returns the number of clips cut."""
+    kinds = [DepthDropout(k) for k in kinds]
+    if kinds == [DepthDropout.TAIL]:
+        return withhold_depth_tail(views, p, last_start)
+    S = len(views)
+    if p <= 0 or "sparse_depth" not in views[0]:
+        return 0
+    if S < 4:
+        raise ValueError(
+            f"depth dropout kinds {kinds} need clips of >= 4 frames, got {S}"
+        )
+    B = views[0]["sparse_depth"].shape[0]
+    device = views[0]["sparse_depth"].device
+    cut = torch.rand(B, device=device) < p
+    fed = torch.ones(B, S, dtype=torch.bool, device=device)
+    for b in cut.nonzero().flatten().tolist():
+        kind = kinds[int(torch.randint(len(kinds), (1,), device=device))]
+        fed[b] = _fed_frames(kind, S, last_start, device)
+    for t, view in enumerate(views):
+        keep = fed[:, t, None, None]
+        if keep.all():
+            continue
         view["sparse_depth"] = view["sparse_depth"] * keep
         view["sparse_depth_mask"] = view["sparse_depth_mask"] & keep
     return int(cut.sum())

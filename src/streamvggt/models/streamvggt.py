@@ -397,3 +397,24 @@ def truncate_kv(past_kv: list, window: int) -> list:
         None if kv is None else (kv[0][:, :, -window:], kv[1][:, :, -window:])
         for kv in past_kv
     ]
+
+
+def truncate_kv_anchored(
+    past_kv: list, window: int, anchor: int | None
+) -> tuple[list, int | None]:
+    """truncate_kv that never evicts one frame: `anchor` is that frame's index
+    on the cache's frame axis (None: plain truncate_kv). Keeps the anchor and
+    the last `window - 1` frames, so the cache holds `window` frames either
+    way. Returns the cut cache and the anchor's index in it."""
+    n = next((kv[0].shape[2] for kv in past_kv if kv is not None), 0)
+    if anchor is None:
+        return truncate_kv(past_kv, window), None
+    if anchor >= n - window:  # the plain cut keeps it
+        return truncate_kv(past_kv, window), anchor - max(n - window, 0)
+    keep = torch.tensor([anchor, *range(n - window + 1, n)])
+    return [
+        None
+        if kv is None
+        else tuple(x.index_select(2, keep.to(x.device)) for x in kv)
+        for kv in past_kv
+    ], 0

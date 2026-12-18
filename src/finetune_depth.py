@@ -60,7 +60,7 @@ from streamvggt.depth_cond import (
     simulate_sparse_depth,
 )
 from streamvggt.depth_cond.rays import angular_error_deg, ray_direction_loss
-from streamvggt.depth_cond.scale_token import scale_readout_loss, withhold_depth_tail
+from streamvggt.depth_cond.scale_token import scale_readout_loss, withhold_depth
 from eval.boundary import boundary_f1, fed_pixel_metrics
 from eval.temporal_consistency.metrics import depth_evaluation, tae
 from streamvggt.teacher import TeacherCfg, TeacherModel, build_teacher
@@ -932,8 +932,11 @@ def train_loop(
             # comparable with runs without it
             sparse_stats = sparse_depth_stats(batch, mcfg.depth_cond.sim_mask_ratio)
             # training batches only: validation keeps every frame fed
-            withhold_depth_tail(
-                batch, mcfg.train.depth_dropout_p, mcfg.train.depth_dropout_last_start
+            withhold_depth(
+                batch,
+                mcfg.train.depth_dropout_p,
+                mcfg.train.depth_dropout_kinds,
+                mcfg.train.depth_dropout_last_start,
             )
 
             epoch_f = epoch + data_iter_step / len(data_loader)

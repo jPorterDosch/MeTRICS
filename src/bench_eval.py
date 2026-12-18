@@ -123,6 +123,10 @@ class BenchmarkCfg:
     """The density whose streaming pass is snapshotted; must be swept."""
     image_size: int = 518
     """Long side the model runs at (dust3r load_images_for_eval convention)."""
+    window: int | None = None
+    """KV cache window of the streaming pass, in frames. None: unbounded, as
+    every row before 2026-12. A run trained with train.window was scored with
+    more cached frames than it ever trained on; this scores it as deployed."""
     seed: int = 42
     """Seed of every sparse-depth draw (and SPOT hold-out). Part of the
     benchmark, NOT the training seed: every checkpoint and every baseline arm
@@ -166,6 +170,8 @@ class BenchmarkCfg:
             raise ValueError(
                 f"bench.datasets has unknown entries {unknown}; known: {list(SPECS)}"
             )
+        if self.window is not None and self.window < 1:
+            raise ValueError(f"bench.window must be >= 1 or None, got {self.window}")
         if not self.datasets:
             raise ValueError("bench.datasets is empty")
         if not self.densities:
@@ -783,6 +789,12 @@ def run_benchmark(
         )
     net = accelerator.unwrap_model(model)
     net.eval()
+    if cfg.window is not None:
+        if not hasattr(net, "inference_window"):
+            raise ValueError(
+                "bench.window needs a MetricStreamVGGT (its inference_window)"
+            )
+        net.inference_window = cfg.window
     device = accelerator.device
     rank, world = accelerator.process_index, accelerator.num_processes
     patch, seed = cfg.patch_size, cfg.seed

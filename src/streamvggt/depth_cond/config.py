@@ -123,6 +123,24 @@ class ScaleTarget(str, enum.Enum):
     # median of the log depth over every valid pixel so far (a running
     # histogram, exact to its bin width): the metric's own statistic
     MEDIAN_LOG = "median_log"
+    # the same median over the CURRENT frame's valid pixels only: what the
+    # per-frame scale s_t is measured against, with no memory of earlier views
+    FRAME_MEDIAN_LOG = "frame_median_log"
+    # 90th percentile of the log depth over every valid pixel so far: the far
+    # extent of the scene rather than its middle, which a new near object
+    # entering the view does not move
+    P90_LOG = "p90_log"
+
+
+class DepthDropout(str, enum.Enum):
+    """Shape of the sparse-depth dropout of a training clip
+    (scale_token.withhold_depth). Every kind leaves some frames fed and some
+    not; only TAIL always feeds frame 0."""
+
+    TAIL = "tail"  # fed, then nothing from a random frame on
+    LATE = "late"  # nothing, then fed from a random frame on
+    GAP = "gap"  # fed, nothing for at least half the clip, fed again
+    PERIODIC = "periodic"  # one or two fed frames every few, from a random offset
 
 
 class ScaleReadout(str, enum.Enum):
@@ -411,6 +429,12 @@ class TrainCondCfg:
     # persistent scale state is for -- so an early start trains it on more
     # frames (16-frame clips, W 8: start <= 7 leaves 8 - start such frames).
     depth_dropout_last_start: int | None = None
+    # Dropout shapes a cut clip draws from, uniformly (DepthDropout). TAIL
+    # alone is the 2026-11 recipe, draw for draw; depth_dropout_last_start
+    # applies to TAIL only.
+    depth_dropout_kinds: list[DepthDropout] = field(
+        default_factory=lambda: [DepthDropout.TAIL]
+    )
     # Output heads to fully unfreeze during fine-tuning, in BOTH injection
     # arms (the arms stay comparable because this knob is part of the hashed
     # manifest). The pretrained heads must be free to move for the output to
@@ -427,6 +451,9 @@ class TrainCondCfg:
 
     def validate(self) -> None:
         self.train_heads = [HeadType(h) for h in self.train_heads]
+        self.depth_dropout_kinds = [DepthDropout(k) for k in self.depth_dropout_kinds]
+        if not self.depth_dropout_kinds:
+            raise ValueError("train.depth_dropout_kinds must name at least one kind")
         if self.window is not None and self.window < 1:
             raise ValueError(f"train.window must be >= 1 or None, got {self.window}")
         if (
