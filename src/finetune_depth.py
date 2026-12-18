@@ -62,6 +62,7 @@ from streamvggt.depth_cond import (
 )
 from streamvggt.depth_cond.rays import angular_error_deg, ray_direction_loss
 from streamvggt.depth_cond.scale_token import scale_readout_loss, withhold_depth
+from streamvggt.models.streamvggt import StreamCarry
 from eval.boundary import boundary_f1, fed_pixel_metrics
 from eval.temporal_consistency.metrics import depth_evaluation, tae
 from streamvggt.teacher import TeacherCfg, TeacherModel, build_teacher
@@ -956,7 +957,7 @@ def train_loop(
             # those of the clip's mean loss, less what crosses a boundary.
             S = len(batch)
             chunk = mcfg.train.bptt_chunk or S
-            carry = {} if mcfg.train.bptt_chunk is not None else None
+            carry = StreamCarry() if mcfg.train.bptt_chunk is not None else None
             loss_value, loss_details = 0.0, {}
             for start in range(0, S, chunk):
                 views = batch[start : start + chunk]
@@ -1713,6 +1714,11 @@ def main(cfg: FinetuneDepthCfg) -> None:
         raise ValueError(
             f"train.bptt_chunk {chunk} must be shorter than the {clip}-frame clips "
             "and not leave a one-frame last chunk (it has no temporal loss)"
+        )
+    if chunk is not None and not cfg.fixed_length:
+        raise ValueError(
+            "train.bptt_chunk needs fixed_length: a clip of any other length "
+            "could leave a one-frame last chunk"
         )
 
     manifest = build_manifest(cfg)

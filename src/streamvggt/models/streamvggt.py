@@ -18,6 +18,18 @@ class StreamVGGTOutput(ModelOutput):
     ress: Optional[List[dict]] = None
     views: Optional[torch.Tensor] = None
 
+class StreamCarry:
+    """The state a stream hands from one chunk to the next
+    (StreamVGGT.inference's `carry`): the KV cache and the scale state, both
+    detached. A plain object, not a dict: DistributedDataParallel rebuilds a
+    dict argument on its way to forward(), and the state written into the
+    copy would be lost."""
+
+    def __init__(self):
+        self.past_kv = None  # None: the stream has not started
+        self.scale_prev = None
+
+
 class ScaleReadoutHead(nn.Module):
     """[..., 2C] last-layer scale token -> [...] log scale. The last layer is
     zero-init, so the readout starts at 0: a factorised output starts as the
@@ -253,7 +265,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         depth_only: run the depth head alone (and the scale readout): no
         camera, point or track head, and no such keys in the results. For the
         windowed training forward, whose losses and validation read depth only.
-        carry: a dict that makes this call one chunk of a longer stream
+        carry: a StreamCarry that makes this call one chunk of a longer stream
         (truncated backpropagation through time, depth_cond train.bptt_chunk).
         Non-empty: the stream resumes from the KV cache and scale state a
         previous call left in it. On return it holds this call's,
@@ -282,8 +294,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         all_ress = []
         processed_frames = []
         scale_prev = None
-        if carry:
-            past_key_values, scale_prev = carry["past_kv"], carry["scale_prev"]
+        if carry is not None and carry.past_kv is not None:
+            past_key_values, scale_prev = carry.past_kv, carry.scale_prev
 
         # CUDA events rather than a per-frame synchronize(): they are enqueued on
         # the stream like kernels, so the CPU keeps running ahead and the loop we
@@ -397,11 +409,11 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             frame_times_ms.extend(host_times)
 
         if carry is not None:
-            carry["past_kv"] = [
+            carry.past_kv = [
                 None if kv is None else tuple(x.detach() for x in kv)
                 for kv in past_key_values
             ]
-            carry["scale_prev"] = None if scale_prev is None else scale_prev.detach()
+            carry.scale_prev = None if scale_prev is None else scale_prev.detach()
 
         output = StreamVGGTOutput(ress=all_ress, views=processed_frames)
         return output

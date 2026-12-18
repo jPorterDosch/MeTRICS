@@ -43,6 +43,7 @@ from streamvggt.models.aggregator import Aggregator
 from streamvggt.models.streamvggt import (
     RayDirectionHead,
     ScaleReadoutHead,
+    StreamCarry,
     StreamVGGT,
     truncate_kv_anchored,
 )
@@ -354,12 +355,12 @@ def test_chunked_forward_is_the_unbroken_stream_with_the_gradient_cut(monkeypatc
         m.conditioner.token_proj.weight.normal_(std=0.1)
     fs = fed_frames(S=6)
     whole = m(fs)
-    carry, parts = {}, []
+    carry, parts = StreamCarry(), []
     for a in range(0, 6, 2):
         parts.append(m(fs[a : a + 2], carry=carry))
-        assert not carry["scale_prev"].requires_grad
-        assert not any(x.requires_grad for kv in carry["past_kv"] for x in kv)
-        assert carry["past_kv"][0][0].shape[2] == 2  # the window, not the clip
+        assert not carry.scale_prev.requires_grad
+        assert not any(x.requires_grad for kv in carry.past_kv for x in kv)
+        assert carry.past_kv[0][0].shape[2] == 2  # the window, not the clip
     chunked = torch.cat([depth_of(p) for p in parts], 1)
     # same values as one pass: a boundary is invisible to the forward
     assert torch.allclose(chunked, depth_of(whole), rtol=1e-4, atol=1e-6)
@@ -375,7 +376,7 @@ def test_chunked_forward_is_the_unbroken_stream_with_the_gradient_cut(monkeypatc
     assert not torch.allclose(g_chunk, g_whole, rtol=1e-3, atol=0)
     # a carry is a streaming-forward thing
     with pytest.raises(ValueError):
-        metric_model(monkeypatch, ScaleTokenCfg())(fed_frames(), carry={})
+        metric_model(monkeypatch, ScaleTokenCfg())(fed_frames(), carry=StreamCarry())
     with pytest.raises(ValueError):
         TrainCondCfg(bptt_chunk=16).validate()  # no window
     with pytest.raises(ValueError):

@@ -52,20 +52,24 @@
 # clips of truncated backpropagation (CLIP below) and their own clip-length
 # controls: arms 0 and 2 on the same clips.
 #
-# CLIP=<frames> (unset: the 16-frame recipe above) trains any
-# arm on longer clips by truncated backpropagation through time
-# (train.bptt_chunk 16: a backward pass per 16 frames, the cache and the scale
-# state carried across detached, one optimizer step per clip; memory stays
-# that of 16 frames). It scales the rest of the recipe with the clip: the TAIL
+# CLIP=<frames> (unset: the 16-frame recipe above) sets the clip length of any
+# arm. Above 16 frames the clip is trained by truncated backpropagation
+# through time (train.bptt_chunk 16: a backward pass per 16 frames, the cache
+# and the scale state carried across detached, one optimizer step per clip;
+# memory stays that of 16 frames); up to 16 it is one backward pass, as
+# before. It scales the rest of the recipe with the clip: the TAIL
 # start is drawn in [1, CLIP/2 - 1], and an epoch holds 16/CLIP as many clips,
 # so the frames shown, and roughly the wall clock, are those of the 16-frame
 # arms, at 16/CLIP as many optimizer steps.
 #
 # HIGHRES=0 leaves ARKitScenes high-res out of the training mixture (the
 # validation sets are unchanged). Its loader refuses clips of more than 32
-# frames (arkitscenes.PARTITION_MIN_FRAMES: a scene is high-res if it has a
-# laser-GT run of 32 frames, and nothing says it has a longer one), so
-# CLIP > 32 implies HIGHRES=0; the 16-frame controls of a long-clip arm set it
+# frames (arkitscenes.PARTITION_MIN_FRAMES): the low-res loader gives up every
+# scene with a laser-GT run of 32 frames to the high-res one, so a high-res
+# scene whose runs are all shorter than the clip would be sampled by neither.
+# Little is lost: its runs are short (6,010 16-frame clips in 186 scenes,
+# about 32 start frames a scene). So CLIP > 32 implies HIGHRES=0; the 16-frame
+# controls of a long-clip arm set it
 # too, so that the two differ in the clip length alone. The other four
 # datasets keep their epoch sizes. Scenes with a clip of 128 frames at stride
 # 1 (2026-12-18, jobs 6802086-89, eval_jd/clip_length_2026-12-18): ScanNet
@@ -209,9 +213,12 @@ mkdir -p "$CKPT_DIR" "$REPO/logs"
 # last occurrence of a flag wins)
 LONG=()
 if [ "$CLIP" != 16 ]; then
-    LONG+=(--train-dataset.num-views "$CLIP" --train.bptt-chunk 16
+    LONG+=(--train-dataset.num-views "$CLIP"
            --train.depth-dropout-last-start $((CLIP / 2 - 1)))
 fi
+# chunks only when there is more than one (a 17-frame clip would leave a
+# one-frame chunk, which finetune_depth refuses)
+[ "$CLIP" -le 16 ] || LONG+=(--train.bptt-chunk 16)
 EPOCH=($((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((750 * 16 / CLIP)))
 if [ "$HIGHRES" = 1 ]; then
     LONG+=(--train-dataset.epoch-size "${EPOCH[@]}" $((375 * 16 / CLIP)))

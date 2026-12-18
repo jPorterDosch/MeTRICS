@@ -13,7 +13,7 @@ import time
 import torch
 import torch.nn as nn
 
-from streamvggt.models.streamvggt import StreamVGGT, StreamVGGTOutput
+from streamvggt.models.streamvggt import StreamCarry, StreamVGGT, StreamVGGTOutput
 
 from .cache import EncoderFeatureCache
 from .conditioner import DepthConditioner, dpt_fusion_sizes
@@ -347,7 +347,7 @@ class MetricStreamVGGT(nn.Module):
         self,
         views: list[dict],
         query_points: torch.Tensor | None = None,
-        carry: dict | None = None,
+        carry: StreamCarry | None = None,
     ) -> StreamVGGTOutput:
         """`carry`: these views are one chunk of a longer clip
         (train.bptt_chunk); see StreamVGGT.inference. The conditioner then runs
