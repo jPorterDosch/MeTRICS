@@ -344,8 +344,14 @@ class MetricStreamVGGT(nn.Module):
     # forward / inference
     # ------------------------------------------------------------------
     def forward(
-        self, views: list[dict], query_points: torch.Tensor | None = None
+        self,
+        views: list[dict],
+        query_points: torch.Tensor | None = None,
+        carry: dict | None = None,
     ) -> StreamVGGTOutput:
+        """`carry`: these views are one chunk of a longer clip
+        (train.bptt_chunk); see StreamVGGT.inference. The conditioner then runs
+        on the chunk alone."""
         images = torch.stack([view["img"] for view in views], dim=0).permute(
             1, 0, 2, 3, 4
         )
@@ -354,12 +360,18 @@ class MetricStreamVGGT(nn.Module):
         conditioning = self._route_conditioning(views, images)
         patch_tokens = self._cached_patch_tokens(views, images)
         if self.cfg.train.window is None:
+            if carry is not None:
+                raise ValueError(
+                    "carry needs the one-frame-at-a-time forward (train.window)"
+                )
             return self.model(
                 views, query_points, patch_tokens=patch_tokens, **conditioning
             )
-        return self._forward_windowed(views, patch_tokens, conditioning)
+        return self._forward_windowed(views, patch_tokens, conditioning, carry)
 
-    def _forward_windowed(self, views, patch_tokens, conditioning) -> StreamVGGTOutput:
+    def _forward_windowed(
+        self, views, patch_tokens, conditioning, carry=None
+    ) -> StreamVGGTOutput:
         """train.window set: the clip one frame at a time through the KV cache,
         cut to the last train.window frames after every step, with gradients
         (the deployment's sliding cache, and the only forward a recurrent scale
@@ -395,6 +407,7 @@ class MetricStreamVGGT(nn.Module):
             depth_token_feats_list=token_list,
             window=self.cfg.train.window,
             patch_tokens_list=patch_list,
+            carry=carry,
         )
 
     # KV cache window of inference(), in frames; None = unbounded. Set by the

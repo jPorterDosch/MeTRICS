@@ -417,6 +417,14 @@ class TrainCondCfg:
     # clips of 10 frames and the parallel forward nothing is ever evicted,
     # which is the regime a recurrent scale token exists for.
     window: int | None = None
+    # Truncated backpropagation through time: a training clip runs in chunks
+    # of this many frames, each with its own loss and backward pass; the KV
+    # cache and the scale state cross a chunk boundary detached, and the
+    # optimizer steps once per clip. The forward pass is that of the unbroken
+    # clip, so memory stays that of one chunk whatever the clip length. None:
+    # one backward pass over the whole clip. Needs train.window; the clip
+    # length must be a multiple of it (checked in finetune_depth.main).
+    bptt_chunk: int | None = None
     # Probability that a training clip loses its sparse depth on some frames
     # (scale_token.withhold_depth; training batches only); the other
     # 1 - depth_dropout_p of the clips stay fed on every frame, whatever
@@ -471,6 +479,11 @@ class TrainCondCfg:
             )
         if self.window is not None and self.window < 1:
             raise ValueError(f"train.window must be >= 1 or None, got {self.window}")
+        if self.bptt_chunk is not None and (self.bptt_chunk < 2 or self.window is None):
+            raise ValueError(
+                "train.bptt_chunk must be >= 2 frames and needs train.window, got "
+                f"bptt_chunk {self.bptt_chunk}, window {self.window}"
+            )
         if (
             self.depth_dropout_last_start is not None
             and self.depth_dropout_last_start < 1

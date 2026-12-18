@@ -49,9 +49,19 @@
 # a period of at most 8 frames, so the window always holds a fed frame, and
 # the frames per cut clip whose fed frames have all left the window fall from
 # 4.0 (TAIL alone) to 1.6 on average (simulated draws). They are for the long
-# clips of truncated backpropagation, which also need a later
-# --train.depth-dropout-last-start (7 is tuned to 16 frames) and their own
-# clip-length controls: arms 0 and 2 on the same clips.
+# clips of truncated backpropagation (CLIP below) and their own clip-length
+# controls: arms 0 and 2 on the same clips.
+#
+# CLIP=<frames> (a multiple of 16; unset: the 16-frame recipe above) trains any
+# arm on longer clips by truncated backpropagation through time
+# (train.bptt_chunk 16: a backward pass per 16 frames, the cache and the scale
+# state carried across detached, one optimizer step per clip; memory stays
+# that of 16 frames). It scales the rest of the recipe with the clip: the TAIL
+# start is drawn in [1, CLIP/2 - 1], and an epoch holds 16/CLIP as many clips,
+# so the frames shown, and roughly the wall clock, are those of the 16-frame
+# arms, at 16/CLIP as many optimizer steps.
+#
+#   CLIP=64 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
 #
 # Every arm: the conv-stem encoder (PREFILL_CONV, the encoder sweep's best,
 # 960e8e2d2bc2b5cc, no edge loss), token injection, LoRA, tube-mask sparsity,
@@ -140,6 +150,17 @@
 # =============================================================================
 
 set -euo pipefail
+
+CLIP=${CLIP:-16}
+[ $((CLIP % 16)) = 0 ] || { echo "[fatal] CLIP=$CLIP is not a multiple of 16"; exit 1; }
+LONG=()
+if [ "$CLIP" != 16 ]; then
+    LONG=(--train-dataset.num-views "$CLIP" --train.bptt-chunk 16
+          --train.depth-dropout-last-start $((CLIP / 2 - 1))
+          --train-dataset.epoch-size $((1125 * 16 / CLIP)) $((1125 * 16 / CLIP))
+                                     $((1125 * 16 / CLIP)) $((750 * 16 / CLIP))
+                                     $((375 * 16 / CLIP)))
+fi
 
 ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
            token_rec_fact_frame_median token_rec_fact_p90
@@ -268,6 +289,7 @@ for i in "${ARMS[@]}"; do
         --num-workers 12 \
         --print-freq 10 \
         "${BENCH_ARGS[@]}" \
+        "${LONG[@]}" \
         "$@" \
         || echo "=== arm $i did not run to completion (exists or failed); continuing ==="
 done

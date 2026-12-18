@@ -345,6 +345,57 @@ def test_windowed_forward_matches_windowed_inference(monkeypatch):
     }
 
 
+def test_chunked_forward_is_the_unbroken_stream_with_the_gradient_cut(monkeypatch):
+    m = metric_model(
+        monkeypatch, ScaleTokenCfg(enabled=True, recurrent=True), window=2
+    ).eval()
+    with torch.no_grad():
+        m.model.aggregator.scale_carry.proj.weight.normal_(std=0.1)
+        m.conditioner.token_proj.weight.normal_(std=0.1)
+    fs = fed_frames(S=6)
+    whole = m(fs)
+    carry, parts = {}, []
+    for a in range(0, 6, 2):
+        parts.append(m(fs[a : a + 2], carry=carry))
+        assert carry["frame"] == a + 2
+        assert not carry["scale_prev"].requires_grad
+        assert not any(x.requires_grad for kv in carry["past_kv"] for x in kv)
+        assert carry["past_kv"][0][0].shape[2] == 2  # the window, not the clip
+    chunked = torch.cat([depth_of(p) for p in parts], 1)
+    # same values as one pass: a boundary is invisible to the forward
+    assert torch.allclose(chunked, depth_of(whole), rtol=1e-4, atol=1e-6)
+    readouts = [r["scale_log"] for p in parts for r in p.ress]
+    for a, b in zip(readouts, [r["scale_log"] for r in whole.ress], strict=True):
+        assert torch.allclose(a, b, rtol=1e-4, atol=1e-6)
+    # the last chunk's loss reaches the carry projection (frames 4-5 read the
+    # carried state) but nothing a previous chunk computed
+    carry_w = m.model.aggregator.scale_carry.proj.weight
+    (g_chunk,) = torch.autograd.grad(depth_of(parts[-1]).sum(), carry_w)
+    (g_whole,) = torch.autograd.grad(depth_of(whole)[:, 4:].sum(), carry_w)
+    assert g_chunk.abs().sum() > 0
+    assert not torch.allclose(g_chunk, g_whole, rtol=1e-3, atol=0)
+    # a carry is a streaming-forward thing
+    with pytest.raises(ValueError):
+        metric_model(monkeypatch, ScaleTokenCfg())(fed_frames(), carry={})
+    with pytest.raises(ValueError):
+        TrainCondCfg(bptt_chunk=16).validate()  # no window
+    with pytest.raises(ValueError):
+        TrainCondCfg(bptt_chunk=1, window=8).validate()
+    TrainCondCfg(bptt_chunk=16, window=8).validate()
+
+
+def test_readout_loss_of_the_chunks_adds_up_to_the_clips():
+    torch.manual_seed(0)
+    views = [{"depthmap": torch.rand(2, 4, 4) * 5 + 0.5} for _ in range(6)]
+    preds = [{"scale_log": torch.randn(2)} for _ in range(6)]
+    for target in ScaleTarget:
+        whole = scale_readout_loss(preds, views, target)
+        parts = [
+            scale_readout_loss(preds[a : a + 2], views, target, a) for a in (0, 2, 4)
+        ]
+        assert torch.isclose(whole, sum(parts) / 3)
+
+
 # ---------------------------------------------------------------------------
 # training-side helpers
 # ---------------------------------------------------------------------------

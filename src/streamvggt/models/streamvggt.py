@@ -229,7 +229,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
     def inference(self, frames, query_points: torch.Tensor = None, past_key_values=None,
                   depth_token_feats_list=None, depth_head_residuals_list=None,
                   frame_times_ms=None, window=None, patch_tokens_list=None,
-                  depth_only=False):
+                  depth_only=False, carry=None):
         """Streaming inference with the causal KV cache.
 
         depth_token_feats_list / depth_head_residuals_list: optional per-frame
@@ -253,7 +253,16 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         depth_only: run the depth head alone (and the scale readout): no
         camera, point or track head, and no such keys in the results. For the
         windowed training forward, whose losses and validation read depth only.
+        carry: a dict that makes this call one chunk of a longer stream
+        (truncated backpropagation through time, depth_cond train.bptt_chunk).
+        Non-empty: the stream resumes from the KV cache, scale state and frame
+        count a previous call left in it. On return it holds this call's,
+        DETACHED: the next chunk sees the same values as an unbroken pass, and
+        its gradient stops at the boundary. depth_only streams only (the
+        camera head's own cache is not carried).
         """
+        if carry is not None and not depth_only:
+            raise ValueError("carry needs depth_only: the camera cache is not carried")
         if depth_token_feats_list is not None and len(depth_token_feats_list) != len(frames):
             raise ValueError(
                 f"depth_token_feats_list has {len(depth_token_feats_list)} entries "
@@ -273,6 +282,10 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         all_ress = []
         processed_frames = []
         scale_prev = None
+        first = 0  # this call's first frame, counted from the stream's start
+        if carry:
+            past_key_values, scale_prev = carry["past_kv"], carry["scale_prev"]
+            first = carry["frame"]
 
         # CUDA events rather than a per-frame synchronize(): they are enqueued on
         # the stream like kernels, so the CPU keeps running ahead and the loop we
@@ -305,7 +318,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                 images,
                 past_key_values=past_key_values,
                 use_cache=True,
-                past_frame_idx=i,
+                past_frame_idx=first + i,
                 patch_tokens=patch_tokens_list[i] if patch_tokens_list is not None else None,
                 injected_patch_feats=token_feats,
                 scale_prev=scale_prev,
@@ -384,6 +397,14 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             frame_times_ms.extend(s.elapsed_time(e) for s, e in events)
         elif timing:
             frame_times_ms.extend(host_times)
+
+        if carry is not None:
+            carry["past_kv"] = [
+                None if kv is None else tuple(x.detach() for x in kv)
+                for kv in past_key_values
+            ]
+            carry["scale_prev"] = None if scale_prev is None else scale_prev.detach()
+            carry["frame"] = first + len(frames)
 
         output = StreamVGGTOutput(ress=all_ress, views=processed_frames)
         return output
