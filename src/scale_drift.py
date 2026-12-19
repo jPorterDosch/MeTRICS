@@ -105,6 +105,18 @@ them as scene_log / readout_log / token_norm. Every frame's metric AbsRel
 and delta1 on the scored pixels (the prediction as it is, no alignment) are
 in per_frame.csv too (abs_rel, delta1), drawn in <out>/accuracy.png.
 
+A curve that takes depth and loses it also gets its scale error against the
+frames since the last metric observation (<out>/retention.png, summary
+`abs_error_since_fed`: every clip and frame at the same gap pooled, the
+median with its 95% interval from resampling clips) and, when depth returns,
+the error just before and on the frames receiving the 1st, 2nd and 5th
+measurement since (`abs_error_on_return`).
+
+--density sets the share of pixels in every clip's sparse draw (default 0.05,
+the benchmark's) and --noise KIND:PARAMS corrupts the fed values
+(eval.depth_noise: gauss, outlier, bias, burst, patch; repeatable), both for
+every curve of the run alike. The GT and the scored pixels are untouched.
+
 Summary and figures are computed from per_frame.csv's rows, so a finished
 run is redrawn without a GPU (after a change to a statistic or a plot):
 
@@ -123,6 +135,7 @@ import json
 import math
 import os
 import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -140,7 +153,9 @@ from bench_eval import (  # noqa: E402
     attach_sparse_depth,
 )
 from eval import provenance as PROV  # noqa: E402
+from eval.depth_noise import corrupt, parse_noise  # noqa: E402
 from eval.protocols import gt_valid_mask  # noqa: E402
+from eval.scale_belief import retention, return_errors  # noqa: E402
 from eval.streaming_window import stream_depth  # noqa: E402
 from eval.vda_benchmark import (  # noqa: E402
     SPECS,
@@ -153,6 +168,18 @@ from streamvggt.depth_cond.config import ScaleTarget  # noqa: E402
 from streamvggt.depth_cond.scale_token import running_log_scale  # noqa: E402
 
 DENSITY = 0.05
+
+
+@dataclass
+class Feed:
+    """What every clip's sparse depth is, before any curve withholds frames
+    of it (main sets it from --density / --noise; _clip reads it)."""
+
+    density: float = DENSITY  # share of pixels in the TUBE_MASK draw
+    noise: tuple[str, ...] = ()  # eval.depth_noise corruptions, in order
+
+
+FEED = Feed()
 DATASET = "scannet"
 DEFAULT_BASE = "/lustre/isaac24/proj/UTK0516/ckpt/checkpoints.pth"
 EXPERIMENTS = ("dropout", "step", "sine", "jitter", "splice", "cut")
@@ -698,8 +725,15 @@ def _clip(seq, spec, bench, device, tae: bool = True):
     # the benchmark's own draw for this clip (tag and seed as its scoring), so
     # every curve sees the same fed pixels
     tag = f"{spec.name}/tae/{seq.name}" if tae else f"{spec.name}/{seq.name}"
-    attach_sparse_depth(views, DENSITY, tag, bench.patch_size, bench.seed, device)
-    _, fed = _sparse_arrays(views)
+    attach_sparse_depth(views, FEED.density, tag, bench.patch_size, bench.seed, device)
+    depth, fed = _sparse_arrays(views)
+    if FEED.noise:
+        # the measurements only: the GT, and so the scored pixels, are as they
+        # were. Seeded by the clip, so every curve gets the same corruption
+        rng = np.random.default_rng([zlib.crc32(tag.encode()), bench.seed])
+        noisy = corrupt(depth, fed, FEED.noise, rng)
+        for view, d in zip(views, noisy, strict=True):
+            view["sparse_depth"] = torch.from_numpy(d)[None].to(view["sparse_depth"])
     box = views[0].get("gt_box")  # whole-frame input, as bench_eval reads it
     # every curve is scored on the same pixels: GT-valid and never in the draw
     # (the fed ones would measure copying), on every frame; sparse_mask_to_gt
@@ -1023,6 +1057,32 @@ def _pearson(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.corrcoef(a[ok], b[ok])[0, 1])
 
 
+def plot_retention(args, curves, kept: dict, out: Path) -> None:
+    """retention.png: the metric scale error against the frames since the
+    last metric observation (0 = a fed frame), every clip and frame at the
+    same gap pooled (eval.scale_belief.retention). Dotted: the first gap at
+    which the cache holds no fed frame."""
+    fig, ax = plt.subplots(figsize=(9, 4.5), constrained_layout=True)
+    for k, c in enumerate(curves):
+        r = kept.get(c.label)
+        if r is None or len(r["gap"]) < 2:
+            continue
+        color = _COLORS[k % len(_COLORS)]
+        ax.plot(r["gap"], r["median"], color=color, linewidth=1.5, label=c.label)
+        ax.fill_between(r["gap"], r["ci_low"], r["ci_high"], color=color, alpha=0.15)
+    ax.axvline(args.window - 0.5, color="#9ca3af", linestyle=":", linewidth=1)
+    ax.set_xlabel("frames since the last metric observation")
+    ax.set_ylabel("|log s_t|  (metric scale error)")
+    ax.set_title(
+        f"Scale retention, ScanNet TAE clips, KV window {args.window} (median, "
+        "95% interval over clips; dotted: no fed frame left in the cache)",
+        fontsize=9,
+    )
+    _style(ax)
+    fig.savefig(out / "retention.png", dpi=150)
+    plt.close(fig)
+
+
 def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
     series = group(header, rows, ("curve", "clip"))
     # rows streamed before the scale-token columns existed have none
@@ -1132,6 +1192,15 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
         )
         fig.savefig(out / "scale_drift_kept.png", dpi=150)
         plt.close(fig)
+    # by the frames since the last metric observation: the curves that take
+    # depth and lose it at some point
+    kept_scale = {
+        c.label: retention(absol[c.label], c.fed_mask(n_frames))
+        for c in curves
+        if c.takes_depth and c.withholds
+    }
+    if kept_scale:
+        plot_retention(args, curves, kept_scale, out)
     return {
         "ref_frames": args.ref_frames,
         "scale_token": token_stats,
@@ -1150,6 +1219,18 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
                 "abs_error_by_feed": _fed_split(
                     absol[c.label],
                     c.fed_mask(n_frames) if c.takes_depth else np.ones(n_frames, bool),
+                ),
+                # |log s_t| per gap since the last metric observation, and
+                # just before / just after depth returns
+                **(
+                    {
+                        "abs_error_since_fed": kept_scale[c.label],
+                        "abs_error_on_return": return_errors(
+                            absol[c.label], c.fed_mask(n_frames)
+                        ),
+                    }
+                    if c.label in kept_scale
+                    else {}
                 ),
                 **(
                     {
@@ -1949,6 +2030,19 @@ def main() -> None:
         help="cache size in tokens of the `ovggt:<run>` curves (over all layers; "
         "default: OVGGT's own 200,000). Not the `ovggt` baseline arm's",
     )
+    ap.add_argument(
+        "--density",
+        type=float,
+        default=DENSITY,
+        help="share of pixels in every clip's sparse-depth draw (spatial sparsity)",
+    )
+    ap.add_argument(
+        "--noise",
+        action="append",
+        default=[],
+        help="corruption of the fed depth, KIND:PARAMS (eval.depth_noise); "
+        "repeat to apply several in order",
+    )
     args = ap.parse_args()
     if args.replot is not None:
         if args.curve:
@@ -1959,6 +2053,11 @@ def main() -> None:
         raise ValueError("--curve is required (or --replot)")
     curves = [parse_curve(c) for c in args.curve]
     args.step_factor = sorted(args.step_factor)
+    if not 0.0 < args.density <= 1.0:
+        raise ValueError(f"--density must be in (0, 1], got {args.density}")
+    for text in args.noise:
+        parse_noise(text)  # refused here, not after the models load
+    FEED.density, FEED.noise = args.density, tuple(args.noise)
 
     bench = BenchmarkCfg()
     spec = SPECS[DATASET]
@@ -2009,7 +2108,7 @@ def main() -> None:
         "dataset": DATASET,
         "clips": len(seqs),
         "window": args.window,
-        "density": DENSITY,
+        "density": args.density,
         "settings": {
             k: v for k, v in vars(args).items() if k not in ("curve", "out", "replot")
         },
