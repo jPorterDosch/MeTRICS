@@ -83,7 +83,7 @@ the sliding window's own size. Before `+ema` when both are given.
 
 Sparse depth is the benchmark's own 5% TUBE_MASK draw for each clip (same
 seed and tag as its TAE scoring), so a clip gets the same fed pixels in every
-curve. Per frame, on the GT grid, over GT-valid pixels not fed to the model:
+curve. Per frame, on the GT grid, over every GT-valid pixel (fed or not):
 
   s_t      = median(GT / pred), the scale the frame is off by
   relative = |log(s_t / s_ref)|, s_ref the median of s_t over the clip's
@@ -115,11 +115,10 @@ measurement since (`abs_error_on_return`).
 --density sets the share of pixels in every clip's sparse draw (default 0.05,
 the benchmark's) and --noise KIND:PARAMS corrupts the fed values
 (eval.depth_noise: frame, gauss, outlier, bias, burst, patch; repeatable),
-both for every curve of the run alike. The GT is untouched. The scored pixels
-are the GT-valid ones outside the draw, so they change with --density: give
-every run of a density sweep the same --holdout-density list (all its
-densities) and they are scored on the same pixels. per_frame.csv records what
-each frame was really given (fed_share, fed_corrupted; summary `feed`).
+both for every curve of the run alike. The GT is untouched, and every
+GT-valid pixel is scored, fed or not: the same pixels at every density,
+schedule and noise. per_frame.csv records what each frame was really given
+(fed_share, fed_corrupted; summary `feed`).
 
 Summary and figures are computed from per_frame.csv's rows, so a finished
 run is redrawn without a GPU (after a change to a statistic or a plot):
@@ -181,9 +180,6 @@ class Feed:
 
     density: float = DENSITY  # share of pixels in the TUBE_MASK draw
     noise: tuple[str, ...] = ()  # eval.depth_noise corruptions, in order
-    # other densities whose draws are kept out of the scored pixels too, so
-    # the runs of one --density sweep are all scored on the same pixels
-    holdout: tuple[float, ...] = ()
 
 
 FEED = Feed()
@@ -726,22 +722,12 @@ def _jsonable(x):
 
 def _clip(seq, spec, bench, device, tae: bool = True):
     """(gt, views with the benchmark's sparse draw, scored mask on the GT
-    grid, fed mask on the MODEL grid -- the exact pixels the model was given,
+    grid -- every GT-valid pixel, fed mask on the MODEL grid -- the exact pixels the model was given,
     box), built exactly as the benchmark scores the clip."""
     gt, views = _prepare_sequence(spec, seq, bench.image_size, device)
     # the benchmark's own draw for this clip (tag and seed as its scoring), so
     # every curve sees the same fed pixels
     tag = f"{spec.name}/tae/{seq.name}" if tae else f"{spec.name}/{seq.name}"
-    # the other densities of a sweep, drawn on copies: only their masks are
-    # wanted (a draw's seed includes its density, so they are not nested)
-    held = []
-    for density in FEED.holdout:
-        if density != FEED.density:
-            other = [dict(v) for v in views]
-            attach_sparse_depth(
-                other, density, tag, bench.patch_size, bench.seed, device
-            )
-            held.append(_sparse_arrays(other)[1])
     attach_sparse_depth(views, FEED.density, tag, bench.patch_size, bench.seed, device)
     depth, fed = _sparse_arrays(views)
     if FEED.noise:
@@ -754,19 +740,11 @@ def _clip(seq, spec, bench, device, tae: bool = True):
             view["sparse_depth"] = torch.from_numpy(d)[None].to(view["sparse_depth"])
             view["sparse_corrupted"] = float(c)  # run_dropout's fed_corrupted
     box = views[0].get("gt_box")  # whole-frame input, as bench_eval reads it
-    # every curve is scored on the same pixels: GT-valid and never in the draw
-    # (the fed ones would measure copying), on every frame; sparse_mask_to_gt
-    # is deliberately generous, so this holds out every GT pixel fed
-    valid = gt_valid_mask(gt, spec.max_depth)
-    scored = valid & ~model_to_gt(fed, gt.shape[1:], box, mask=True)
-    for other in held:
-        scored &= ~model_to_gt(other, gt.shape[1:], box, mask=True)
-    if scored.sum() < 0.05 * valid.sum():
-        raise ValueError(
-            f"{tag}: {scored.sum()} of {valid.sum()} GT-valid pixels left to score "
-            f"at --density {FEED.density} (holdout {list(FEED.holdout)}): the fed "
-            "draws cover the frame"
-        )
+    # every GT-valid pixel is scored, the fed ones too: the output is judged
+    # as a whole frame, on the same pixels whatever the density, the schedule
+    # or the noise of the feed (a fed pixel is scored against the GT, not
+    # against what was fed)
+    scored = gt_valid_mask(gt, spec.max_depth)
     return gt, views, scored, fed, box
 
 
@@ -1333,7 +1311,7 @@ def _inputs(args, S: int, clip_no: int, bench) -> dict[str, np.ndarray]:
 def run_response(args, curves, models, seqs, spec, bench, device):
     """step / sine / jitter: each perturbed run against the same model's
     unperturbed run on the same clip and draw. r is measured twice: on the
-    held-out pixels (r, the scored ones, GT grid) and on the fed pixels
+    held-out pixels (r: GT-valid and not fed, GT grid) and on the fed pixels
     themselves (r_fed, on the model grid: exactly the pixels given, no
     resampling blending in their neighbours). r_fed near u with r well below
     it is a model that copies the fed values where it is given them without
@@ -1341,6 +1319,10 @@ def run_response(args, curves, models, seqs, spec, bench, device):
     rows = []
     for n, seq in enumerate(seqs):
         gt, views, scored, fed, box = _clip(seq, spec, bench, device)
+        # this pass asks whether the pixels NOT given a value follow it:
+        # sparse_mask_to_gt is deliberately generous, so every GT pixel fed
+        # is left out
+        held = scored & ~model_to_gt(fed, gt.shape[1:], box, mask=True)
         S = len(views)
         inputs = _inputs(args, S, n, bench)
         for c in curves:
@@ -1352,7 +1334,7 @@ def run_response(args, curves, models, seqs, spec, bench, device):
                     c, model, scale_fed(views, np.exp(u)), args.window, amp
                 )
                 pred = model_to_gt(native, gt.shape[1:], box)
-                r, q = response(pred, pred_0, scored)
+                r, q = response(pred, pred_0, held)
                 r_fed, _ = response(native, native_0, fed)
                 rows += [
                     (c.label, key, seq.name, i, u[i], r[i], q[i], r_fed[i])
@@ -2102,15 +2084,6 @@ def main() -> None:
         help="share of pixels in every clip's sparse-depth draw (spatial sparsity)",
     )
     ap.add_argument(
-        "--holdout-density",
-        type=float,
-        nargs="+",
-        default=[],
-        help="the other densities of a sweep: their draws are left out of the "
-        "scored pixels too, so every run of the sweep (given the same list) is "
-        "scored on the same pixels",
-    )
-    ap.add_argument(
         "--noise",
         action="append",
         default=[],
@@ -2131,10 +2104,7 @@ def main() -> None:
         raise ValueError(f"--density must be in (0, 1], got {args.density}")
     for text in args.noise:
         parse_noise(text)  # refused here, not after the models load
-    if any(not 0.0 < d <= 1.0 for d in args.holdout_density):
-        raise ValueError("--holdout-density values must be in (0, 1]")
     FEED.density, FEED.noise = args.density, tuple(args.noise)
-    FEED.holdout = tuple(sorted(args.holdout_density))
 
     bench = BenchmarkCfg()
     spec = SPECS[DATASET]

@@ -114,9 +114,10 @@ def align(
 ) -> tuple[np.ndarray, float]:
     """(the prediction as `protocol` scores it, [S, H, W] depth on the GT
     grid, and that protocol's AbsRel over the sequence, for the panel label),
-    as score_sequence computes both: `published` scores every GT pixel,
-    `metric` the GT pixels outside `held_out` (the fed ones) on the depth
-    floored and clipped to the valid range, which is what is drawn."""
+    as score_sequence computes both: `published` and `metric` score every
+    GT-valid pixel (minus `held_out`, which score_sequence does not use),
+    `metric` on the depth floored and clipped to the valid range, which is
+    what is drawn."""
     if protocol == "published":
         m, aligned = P.published_metrics(P.as_disparity(pred_gt, output), gt, max_depth)
         return aligned, m.abs_rel
@@ -261,7 +262,6 @@ def extract(args) -> None:
     import bench_baselines as BB
     import bench_eval as BE  # imports croco: TF32 on, process-wide
     from eval import provenance as PROV
-    from eval.vda_benchmark import model_to_gt
 
     spec = SPECS[args.dataset]
     accelerator = Accelerator()
@@ -298,10 +298,6 @@ def extract(args) -> None:
         realized = BE.attach_sparse_depth(
             views, args.density, tag, args.patch_size, args.seed, device
         )
-        _, sparse_mask = BE._sparse_arrays(views)
-        held_out = model_to_gt(
-            sparse_mask, tuple(gt.shape[1:]), views[0].get("gt_box"), mask=True
-        )
         frames = BB.read_frames(seq)
         xs = column_px(args.x, gt.shape[2])
         rgb = gt_grid_rgb(frames, seq, spec, gt.shape[1:])
@@ -321,7 +317,7 @@ def extract(args) -> None:
             if pred_gt.shape != gt.shape:
                 raise ValueError(f"{r.m.label} {tag}: {pred_gt.shape} vs GT {gt.shape}")
             aligned, abs_rel = align(
-                pred_gt, r.output, gt, args.protocol, spec.max_depth, held_out
+                pred_gt, r.output, gt, args.protocol, spec.max_depth
             )
             np.savez_compressed(d / f"{r.m.label}.npz", pred=columns(aligned, xs))
             meta = {

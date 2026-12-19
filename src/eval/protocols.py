@@ -19,9 +19,11 @@ Three protocols, kept apart because they answer different questions:
                   dense GT with the sparse-depth pixels held out. Causal, and
                   symmetric across arms: a model that consumes the sparse depth and
                   one that only sees it post hoc get the same pixels.
-  metric          No alignment at all: raw metric depth against GT, with the
-                  sparse-depth pixels held out like sparse_aligned (published
-                  keeps VDA's scoring, fed pixels included, for parity).
+  metric          No alignment at all: raw metric depth against GT on every
+                  GT-valid pixel, the fed ones included, as depth completion
+                  benchmarks score (and as published does). Until 2026-12-19
+                  it held the sparse-depth pixels out like sparse_aligned:
+                  rows scored before are not comparable with rows after.
 
 Plus two temporal metrics on the published-aligned depth:
   tae_vda         VDA's TAE (bidirectional reprojection with GT K/poses,
@@ -243,10 +245,9 @@ def metric_metrics(
     held_out: np.ndarray | None = None,
 ) -> FrameMetrics:
     """The `metric` protocol: no alignment, raw metric depth against GT.
-    `held_out` [S,H,W] bool: GT pixels excluded from the score -- the
-    benchmark passes the sparse-depth pixels, so a model that is fed them is
-    scored on completion, not on copying its input (the same pixels are held
-    out for every model, fed or not)."""
+    `held_out` [S,H,W] bool: GT pixels excluded from the score. The benchmark
+    passes none (every GT-valid pixel is scored, fed or not); it is for a
+    caller whose GT is the fed sensor itself."""
     _check_seq("pred_depth", pred_depth, gt)
     clipped = np.clip(_finite_or_floor(pred_depth), DEPTH_FLOOR, max_depth).astype(
         np.float32

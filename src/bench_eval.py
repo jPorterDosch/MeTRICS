@@ -373,14 +373,11 @@ def score_sequence(
         spec.max_depth,
         native_disparity=disparity,
     )
-    # an affine-invariant disparity has no metric scale: nothing to score
-    # fed pixels held out (as in sparse_aligned); `published` keeps them, for
-    # parity with VDA's scoring
-    metric = (
-        P.EMPTY
-        if disparity
-        else P.metric_metrics(pred_gt, gt, spec.max_depth, held_out=sparse_mask_gt)
-    )
+    # an affine-invariant disparity has no metric scale: nothing to score.
+    # Every GT-valid pixel, the fed ones too, as depth completion is scored
+    # (KITTI DC, NYUv2) and as `published` does; only sparse_aligned holds the
+    # fed pixels out, because it is fitted on them
+    metric = P.EMPTY if disparity else P.metric_metrics(pred_gt, gt, spec.max_depth)
     row = {
         "dataset": spec.name,
         "sequence": seq.name,
@@ -893,13 +890,7 @@ def run_benchmark(
                             / f"{spec.name}_{seq.name}_{density_key(density)}_{MODE_STREAM}.npz"
                         )
                         # the viewer's stats on the pixels `metric` scores:
-                        # GT-valid, fed sparse pixels held out
-                        score = torch.stack(
-                            [
-                                v["valid_mask"][0] & ~v["sparse_depth_mask"][0].bool()
-                                for v in views
-                            ]
-                        )
+                        # every GT-valid one (save_cloud's default)
                         save_cloud(
                             path,
                             spec,
@@ -909,7 +900,6 @@ def run_benchmark(
                             density,
                             MODE_STREAM,
                             cfg.cloud_frames,
-                            score_mask=score.cpu().numpy(),
                         )
                         _render_cloud(path)
                         cloud_paths.append(path)
