@@ -627,8 +627,10 @@ def test_dropout_summary_splits_error_by_feed_and_plots_accuracy(tmp_path) -> No
         for i in range(8):
             # exact while fed, 0.2 off afterwards, 0.5 off before any depth
             a = 0.0 if fed[i] else (0.2 if i > 2 else 0.5)
+            given = (0.05, 0.0) if fed[i] else (0.0, np.nan)  # fed_share, fed_corrupted
             rows.append(
                 ("Late", clip, i, np.exp(a), a, a, 1.0, np.nan, np.nan, a, 1.0 - a)
+                + given
             )
     summary = SD.summarize_dropout(args, [late], header, rows, tmp_path)
     (curve,) = summary["curves"]
@@ -641,6 +643,21 @@ def test_dropout_summary_splits_error_by_feed_and_plots_accuracy(tmp_path) -> No
     assert len(curve["abs_rel_median"]) == 8
     assert (tmp_path / "accuracy.png").stat().st_size > 0
     assert (tmp_path / "scale_drift.png").stat().st_size > 0
+    # by the frames since the last metric observation: fed 2-4, so gaps 0..4
+    kept = curve["abs_error_since_fed"]
+    assert kept["gap"] == [0, 1, 2, 3, 4] and kept["n"] == [4, 2, 2, 2, 2]
+    assert np.allclose(kept["median"], [0.0, 0.2, 0.2, 0.2, 0.2])
+    assert (tmp_path / "retention.png").stat().st_size > 0
+    assert curve["abs_error_on_return"] == {}  # one run: depth never comes back
+    assert np.isclose(curve["feed"]["fed_share_mean"], 0.05)
+    assert curve["feed"]["scheduled_frames_without_measurement"] == 0
+    assert curve["feed"]["clips_untouched"] == 1.0
+    # rows streamed before the feed columns existed: no feed entry, the rest as is
+    old = SD.summarize_dropout(
+        args, [late], header[:11], [r[:11] for r in rows], tmp_path
+    )
+    assert old["curves"][0]["feed"] is None
+    assert old["curves"][0]["abs_error_since_fed"] == kept
 
 
 def test_parse_curve_pin_and_its_anchor_frame() -> None:

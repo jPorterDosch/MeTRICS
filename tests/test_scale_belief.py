@@ -106,6 +106,7 @@ def _fed(shape=(12, 20, 30), seed=1):
 def test_noise_touches_the_fed_pixels_only_and_is_seeded():
     depth, mask = _fed()
     for spec in (
+        "frame:0.1",
         "gauss:0.1",
         "outlier:0.2:1.0",
         "bias:1.2",
@@ -126,6 +127,18 @@ def test_each_noise_kind_does_what_it_says():
         DN.corrupt(depth, mask, (spec,), np.random.default_rng(3))[mask] / depth[mask]
     )
     assert abs(ratio("gauss:0.1").std() - 0.1) < 0.01
+
+    # per-pixel noise leaves a frame's scale alone; per-frame noise IS that scale
+    def frame_scale(spec):
+        out = DN.corrupt(depth, mask, (spec,), np.random.default_rng(3))
+        return np.array(
+            [np.log(out[t][mask[t]] / depth[t][mask[t]]).mean() for t in range(12)]
+        )
+
+    assert np.abs(frame_scale("gauss:0.1")).max() < 0.02
+    assert 0.03 < frame_scale("frame:0.1").std() < 0.25
+    one = DN.corrupt(depth, mask, ("frame:0.1",), np.random.default_rng(3))
+    assert np.log(one[0][mask[0]] / depth[0][mask[0]]).std() < 1e-6  # one factor
     hit = np.abs(ratio("outlier:0.2:1.0")) > 1e-6
     assert abs(hit.mean() - 0.2) < 0.02
     np.testing.assert_allclose(ratio("bias:1.2"), math.log(1.2), atol=1e-6)
@@ -138,6 +151,12 @@ def test_each_noise_kind_does_what_it_says():
 
     burst = frames_hit("burst:1.3:2:6")
     assert burst.sum() == 4 and burst[:6].sum() == 2  # 2 of every 6
+    noisy = DN.corrupt(depth, mask, ("burst:1.3:2:6",), np.random.default_rng(3))
+    share = DN.corrupted_share(depth, noisy, mask)
+    np.testing.assert_array_equal(share, burst.astype(float))  # all of a frame or none
+    empty = mask.copy()
+    empty[0] = False
+    assert np.isnan(DN.corrupted_share(depth, noisy, empty)[0])
     patch = DN.corrupt(depth, mask, ("patch:0.25:1.5",), np.random.default_rng(3))
     changed = ~np.isclose(patch, depth) & mask
     assert frames_hit("patch:0.25:1.5").all()
@@ -175,3 +194,19 @@ def test_each_noise_kind_does_what_it_says():
 def test_malformed_noise_is_refused(bad):
     with pytest.raises(ValueError):
         DN.parse_noise(bad)
+
+
+def test_feed_summary_reports_what_scheduled_frames_were_given():
+    import scale_drift as SD
+
+    fed = np.array([1, 1, 0, 0, 1], bool)
+    share = np.array([[0.05, 0.05, 0.0, 0.0, 0.05], [0.04, 0.0, 0.0, 0.0, 0.04]])
+    corrupted = np.array(
+        [[1.0, 0.0, np.nan, np.nan, 0.0], [0.0, np.nan, np.nan, np.nan, 0.0]]
+    )
+    r = SD.feed_summary(share, corrupted, fed)
+    assert abs(r["fed_share_mean"] - (0.05 * 3 + 0.04 * 2) / 6) < 1e-12
+    assert r["scheduled_frames_without_measurement"] == 1
+    assert abs(r["corrupted_share_mean"] - 1 / 6) < 1e-12
+    assert r["clips_untouched"] == 0.5
+    assert SD.feed_summary(np.full((2, 5), np.nan), corrupted, fed) is None

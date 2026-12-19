@@ -114,8 +114,12 @@ measurement since (`abs_error_on_return`).
 
 --density sets the share of pixels in every clip's sparse draw (default 0.05,
 the benchmark's) and --noise KIND:PARAMS corrupts the fed values
-(eval.depth_noise: gauss, outlier, bias, burst, patch; repeatable), both for
-every curve of the run alike. The GT and the scored pixels are untouched.
+(eval.depth_noise: frame, gauss, outlier, bias, burst, patch; repeatable),
+both for every curve of the run alike. The GT is untouched. The scored pixels
+are the GT-valid ones outside the draw, so they change with --density: give
+every run of a density sweep the same --holdout-density list (all its
+densities) and they are scored on the same pixels. per_frame.csv records what
+each frame was really given (fed_share, fed_corrupted; summary `feed`).
 
 Summary and figures are computed from per_frame.csv's rows, so a finished
 run is redrawn without a GPU (after a change to a statistic or a plot):
@@ -153,7 +157,7 @@ from bench_eval import (  # noqa: E402
     attach_sparse_depth,
 )
 from eval import provenance as PROV  # noqa: E402
-from eval.depth_noise import corrupt, parse_noise  # noqa: E402
+from eval.depth_noise import corrupt, corrupted_share, parse_noise  # noqa: E402
 from eval.protocols import gt_valid_mask  # noqa: E402
 from eval.scale_belief import retention, return_errors  # noqa: E402
 from eval.streaming_window import stream_depth  # noqa: E402
@@ -177,6 +181,9 @@ class Feed:
 
     density: float = DENSITY  # share of pixels in the TUBE_MASK draw
     noise: tuple[str, ...] = ()  # eval.depth_noise corruptions, in order
+    # other densities whose draws are kept out of the scored pixels too, so
+    # the runs of one --density sweep are all scored on the same pixels
+    holdout: tuple[float, ...] = ()
 
 
 FEED = Feed()
@@ -725,6 +732,16 @@ def _clip(seq, spec, bench, device, tae: bool = True):
     # the benchmark's own draw for this clip (tag and seed as its scoring), so
     # every curve sees the same fed pixels
     tag = f"{spec.name}/tae/{seq.name}" if tae else f"{spec.name}/{seq.name}"
+    # the other densities of a sweep, drawn on copies: only their masks are
+    # wanted (a draw's seed includes its density, so they are not nested)
+    held = []
+    for density in FEED.holdout:
+        if density != FEED.density:
+            other = [dict(v) for v in views]
+            attach_sparse_depth(
+                other, density, tag, bench.patch_size, bench.seed, device
+            )
+            held.append(_sparse_arrays(other)[1])
     attach_sparse_depth(views, FEED.density, tag, bench.patch_size, bench.seed, device)
     depth, fed = _sparse_arrays(views)
     if FEED.noise:
@@ -732,15 +749,24 @@ def _clip(seq, spec, bench, device, tae: bool = True):
         # were. Seeded by the clip, so every curve gets the same corruption
         rng = np.random.default_rng([zlib.crc32(tag.encode()), bench.seed])
         noisy = corrupt(depth, fed, FEED.noise, rng)
-        for view, d in zip(views, noisy, strict=True):
+        share = corrupted_share(depth, noisy, fed)
+        for view, d, c in zip(views, noisy, share, strict=True):
             view["sparse_depth"] = torch.from_numpy(d)[None].to(view["sparse_depth"])
+            view["sparse_corrupted"] = float(c)  # run_dropout's fed_corrupted
     box = views[0].get("gt_box")  # whole-frame input, as bench_eval reads it
     # every curve is scored on the same pixels: GT-valid and never in the draw
     # (the fed ones would measure copying), on every frame; sparse_mask_to_gt
     # is deliberately generous, so this holds out every GT pixel fed
-    scored = gt_valid_mask(gt, spec.max_depth) & ~model_to_gt(
-        fed, gt.shape[1:], box, mask=True
-    )
+    valid = gt_valid_mask(gt, spec.max_depth)
+    scored = valid & ~model_to_gt(fed, gt.shape[1:], box, mask=True)
+    for other in held:
+        scored &= ~model_to_gt(other, gt.shape[1:], box, mask=True)
+    if scored.sum() < 0.05 * valid.sum():
+        raise ValueError(
+            f"{tag}: {scored.sum()} of {valid.sum()} GT-valid pixels left to score "
+            f"at --density {FEED.density} (holdout {list(FEED.holdout)}): the fed "
+            "draws cover the frame"
+        )
     return gt, views, scored, fed, box
 
 
@@ -763,6 +789,9 @@ HEADERS = {
         # metric accuracy on the scored pixels (frame_accuracy); absent before 2026-11-26
         "abs_rel",
         "delta1",
+        # what the frame was really given (run_dropout); absent before 2026-12-19
+        "fed_share",
+        "fed_corrupted",
     ],
     "response": ["curve", "perturbation", "clip", "frame", "u", "r", "q", "r_fed"],
     "splice": ["curve", "factor", "pair", "frame", "scale", "median_scaled_absrel"],
@@ -867,6 +896,15 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                     withhold_frames(curve_views, curve.fed_mask(len(gt)))
                 pred = curve_depth(curve, model, curve_views, args.window, amp, held)
                 pred_gt = model_to_gt(pred, gt.shape[1:], box)
+            # what each frame was really given, after the schedule: the share
+            # of its pixels fed (a scheduled frame whose draw fell on GT holes
+            # has none) and the share of those a --noise changed
+            fed_share = np.full(len(gt), np.nan)
+            corrupted = np.full(len(gt), np.nan)
+            if curve.takes_depth:
+                fed_share = _sparse_arrays(curve_views)[1].mean((1, 2))
+                clip_share = np.array([v.get("sparse_corrupted", 0.0) for v in views])
+                corrupted = np.where(fed_share > 0, clip_share, np.nan)
             s = frame_scales(pred_gt, gt, scored)
             r, a = drift_rows(s, reference_frames(curve, len(gt), args.ref_frames))
             absrel, d1 = frame_accuracy(pred_gt, gt, scored)
@@ -886,6 +924,8 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                     norm[i],
                     absrel[i],
                     d1[i],
+                    fed_share[i],
+                    corrupted[i],
                 )
                 for i in range(len(s))
             ]
@@ -1083,6 +1123,24 @@ def plot_retention(args, curves, kept: dict, out: Path) -> None:
     plt.close(fig)
 
 
+def feed_summary(fed_share: np.ndarray, corrupted: np.ndarray, fed: np.ndarray):
+    """What a curve's scheduled frames were really given, from [clips, S]
+    fed_share / fed_corrupted and the schedule: the mean share of pixels fed
+    (the realized density), the scheduled frames that got no pixel at all,
+    and how much of the fed depth a --noise changed -- with the share of
+    clips it left untouched, which a burst or a patch can. None for rows
+    streamed before the columns existed."""
+    if not np.isfinite(fed_share).any():
+        return None
+    given, changed = fed_share[:, fed], np.nan_to_num(corrupted[:, fed])
+    return {
+        "fed_share_mean": float(given.mean()),
+        "scheduled_frames_without_measurement": int((given == 0).sum()),
+        "corrupted_share_mean": float(changed.mean()),
+        "clips_untouched": float((changed.sum(1) == 0).mean()),
+    }
+
+
 def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
     series = group(header, rows, ("curve", "clip"))
     # rows streamed before the scale-token columns existed have none
@@ -1091,7 +1149,9 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
     )
 
     def stack(label, col):
-        return np.stack([v[col] for (lab, _), v in series.items() if lab == label])
+        return np.stack(
+            [_column(v, col) for (lab, _), v in series.items() if lab == label]
+        )
 
     rel = {c.label: stack(c.label, "rel_log_drift") for c in curves}
     absol = {c.label: stack(c.label, "abs_log_error") for c in curves}
@@ -1227,6 +1287,11 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
                         "abs_error_since_fed": kept_scale[c.label],
                         "abs_error_on_return": return_errors(
                             absol[c.label], c.fed_mask(n_frames)
+                        ),
+                        "feed": feed_summary(
+                            stack(c.label, "fed_share"),
+                            stack(c.label, "fed_corrupted"),
+                            c.fed_mask(n_frames),
                         ),
                     }
                     if c.label in kept_scale
@@ -2037,6 +2102,15 @@ def main() -> None:
         help="share of pixels in every clip's sparse-depth draw (spatial sparsity)",
     )
     ap.add_argument(
+        "--holdout-density",
+        type=float,
+        nargs="+",
+        default=[],
+        help="the other densities of a sweep: their draws are left out of the "
+        "scored pixels too, so every run of the sweep (given the same list) is "
+        "scored on the same pixels",
+    )
+    ap.add_argument(
         "--noise",
         action="append",
         default=[],
@@ -2057,7 +2131,10 @@ def main() -> None:
         raise ValueError(f"--density must be in (0, 1], got {args.density}")
     for text in args.noise:
         parse_noise(text)  # refused here, not after the models load
+    if any(not 0.0 < d <= 1.0 for d in args.holdout_density):
+        raise ValueError("--holdout-density values must be in (0, 1]")
     FEED.density, FEED.noise = args.density, tuple(args.noise)
+    FEED.holdout = tuple(sorted(args.holdout_density))
 
     bench = BenchmarkCfg()
     spec = SPECS[DATASET]

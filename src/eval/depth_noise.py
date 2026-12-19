@@ -2,8 +2,14 @@
 metric sensor gets wrong, applied to the measurements only (the GT and the
 scored pixels are untouched).
 
+  frame:SIGMA                 every fed pixel of frame t x exp(SIGMA eps_t),
+                              one eps_t per frame, i.i.d. normal: noise ON
+                              THE SCALE a frame's measurements carry, the
+                              one a scale filter has to reject
   gauss:SIGMA                 every fed pixel x exp(SIGMA eps), eps i.i.d.
-                              normal: independent measurement noise
+                              normal: independent per-pixel noise. A frame
+                              feeds thousands of pixels, so its scale moves
+                              by about SIGMA / sqrt(pixels): almost nothing
   outlier:FRACTION:SPREAD     a FRACTION of the fed pixels, drawn i.i.d., x
                               exp(u), u uniform in [-SPREAD, SPREAD]
   bias:FACTOR                 every fed pixel x FACTOR on every frame: a
@@ -17,13 +23,17 @@ scored pixels are untouched).
 
 Several are applied in the order given. Everything is drawn from the
 generator passed in, so a clip's corruption is the same for every curve.
+
+burst and patch are placed without regard to which frames a curve is fed or
+where the fed pixels are, so a clip can come out untouched on the frames a
+curve sees: corrupted_share says how much of each frame's fed depth changed.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-KINDS = {"gauss": 1, "outlier": 2, "bias": 1, "burst": 3, "patch": 2}
+KINDS = {"frame": 1, "gauss": 1, "outlier": 2, "bias": 1, "burst": 3, "patch": 2}
 
 
 def parse_noise(text: str) -> tuple[str, tuple[float, ...]]:
@@ -66,7 +76,9 @@ def corrupt(
     for text in noise:
         kind, p = parse_noise(text)
         factor = np.ones_like(out)
-        if kind == "gauss":
+        if kind == "frame":
+            factor[:] = np.exp(p[0] * rng.standard_normal((S, 1, 1)))
+        elif kind == "gauss":
             factor = np.exp(p[0] * rng.standard_normal(out.shape))
         elif kind == "outlier":
             hit = rng.random(out.shape) < p[0]
@@ -85,3 +97,14 @@ def corrupt(
             factor[:, top : top + ph, left : left + pw] = p[1]
         out = np.where(mask, out * factor, out)
     return out.astype(depth.dtype)
+
+
+def corrupted_share(
+    clean: np.ndarray, noisy: np.ndarray, mask: np.ndarray
+) -> np.ndarray:
+    """[S] share of each frame's fed pixels whose value a corruption changed
+    (NaN for a frame with no fed pixel)."""
+    fed = mask.reshape(len(mask), -1)
+    changed = (noisy != clean).reshape(len(mask), -1) & fed
+    with np.errstate(invalid="ignore"):
+        return changed.sum(1) / np.where(fed.any(1), fed.sum(1), np.nan)
