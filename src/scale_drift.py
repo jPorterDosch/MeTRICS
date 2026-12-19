@@ -863,8 +863,9 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
 def plot_scale_token(args, curves, series, out: Path) -> list[dict]:
     """scale_token.png: what the scale token holds against the scene's scale,
     for the curves that have one. Top: the readout's error, readout_log -
-    scene_log, over the clip (0 = the token's estimate is the running median
-    log depth of the scene). Middle: the token's L2 norm. Bottom: readout
+    scene_log, over the clip (0 = the token's estimate is its own training
+    target on the scene; run_dropout: curves trained on different targets are
+    each measured against their own). Middle: the token's L2 norm. Bottom: readout
     against scene scale per clip, on the last fed frame and the last frame.
     Returns each curve's numbers for summary.json ([] and no figure when no
     curve has a token)."""

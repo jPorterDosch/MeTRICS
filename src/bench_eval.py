@@ -744,6 +744,24 @@ def tae_window(
     return win, gt[lo:hi], sl
 
 
+def refuse_other_window(output_dir: str, window: int | None) -> None:
+    """Raise when <output_dir>/bench_results.json was scored with another KV
+    cache window (bench.window; None, also for results older than the option,
+    is the unbounded cache). The two are different rows of a table, and a
+    table reads the file by its path alone."""
+    prior = Path(output_dir) / "bench_results.json"
+    if not prior.exists():
+        return
+    with open(prior) as f:
+        scored = json.load(f).get("config", {}).get("window")
+    if scored != window:
+        raise FileExistsError(
+            f"{prior} was scored with bench.window={scored}; this scoring has "
+            f"bench.window={window} and would replace it. Give it another "
+            "output directory."
+        )
+
+
 def run_benchmark(
     model: torch.nn.Module,
     accelerator: Accelerator,
@@ -779,6 +797,7 @@ def run_benchmark(
             f"({provenance['autocast_dtype']} autocast)"
         )
     cfg.validate()
+    refuse_other_window(output_dir, cfg.window)
     missing = bench_root_ok(cfg.root, cfg.datasets, cfg.tae_datasets)
     missing += spot_missing(cfg)
     if missing:
