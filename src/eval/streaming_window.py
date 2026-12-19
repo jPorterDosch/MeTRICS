@@ -36,6 +36,7 @@ def stream_depth(
     window: int | None,
     amp: bool = True,
     scale_out: dict | None = None,
+    anchor: int | None = None,
 ) -> np.ndarray:
     """[S, h, w] float32 depth, one frame at a time through the model's own
     aggregator and depth head, the cache cut to the last `window` frames after
@@ -50,13 +51,18 @@ def stream_depth(
     frame, [S] float64 each (NaN where the model has none): "readout_log",
     the readout head's log scale (the token's own estimate of the scene's
     scale, StreamVGGT.scale_log), and "token_norm", the L2 norm of the newest
-    frame's last-layer scale token."""
+    frame's last-layer scale token.
+
+    `anchor`: index of a frame the window never evicts (it then holds that
+    frame and the last `window - 1`, truncate_kv_anchored); None = plain."""
     from streamvggt.depth_cond import MetricStreamVGGT
+    from streamvggt.models.streamvggt import truncate_kv_anchored
 
     metric = isinstance(model, MetricStreamVGGT)
     inner = model.model if metric else model
     past_kv = [None] * inner.aggregator.depth
     scale_prev = None
+    anchor_at = None  # the anchor frame's index on the cache's frame axis
     out = []
     idx = inner.aggregator.scale_token_idx
     readouts = np.full(len(views), np.nan)
@@ -95,7 +101,9 @@ def stream_depth(
             norms[i] = float(tokens[-1][0, -1, idx].float().norm())
         out.append(depth[0, 0, :, :, 0].float().cpu().numpy())
         if window is not None:
-            past_kv = truncate_cache(past_kv, window)
+            if i == anchor:  # just appended: the newest slice
+                anchor_at = next(kv[0].shape[2] for kv in past_kv if kv is not None) - 1
+            past_kv, anchor_at = truncate_kv_anchored(past_kv, window, anchor_at)
     if scale_out is not None:
         scale_out["readout_log"] = readouts
         scale_out["token_norm"] = norms

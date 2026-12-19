@@ -34,6 +34,72 @@
 #                                             through attention to the cached
 #                                             K/V (multi-hop, as every token
 #                                             in every arm does)
+#    4   as arm 2, readout target FRAME_MEDIAN_LOG (frame t's own median)
+#    5   as arm 2, readout target P90_LOG (running 90th percentile)
+#    6   as arm 0, mixed dropout kinds
+#    7   as arm 2, mixed dropout kinds
+#    8   as arm 2, with the ray direction head (--ray-head.enabled)
+#
+# Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
+# the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
+#
+# Arms 6-7 (2026-12-18) draw each cut clip's dropout shape from TAIL, LATE, GAP
+# and PERIODIC (train.depth_dropout_kinds) at equal weight
+# (train.depth_dropout_weights); half the clips still keep depth on every
+# frame, as in every arm. DO NOT RUN THEM ON 16-FRAME CLIPS: PERIODIC then has
+# a period of at most 8 frames, so the window always holds a fed frame, and
+# the frames per cut clip whose fed frames have all left the window fall from
+# 4.0 (TAIL alone) to 1.6 on average (simulated draws). They are for the long
+# clips of truncated backpropagation (CLIP below) and their own clip-length
+# controls: arms 0 and 2 on the same clips.
+#
+# CLIP=<frames> (unset: the 16-frame recipe above) sets the clip length of any
+# arm. Above 16 frames the clip is trained by truncated backpropagation
+# through time (train.bptt_chunk 16: a backward pass per 16 frames, the cache
+# and the scale state carried across detached, one optimizer step per clip;
+# memory stays that of 16 frames); up to 16 it is one backward pass, as
+# before. It scales the rest of the recipe with the clip: the TAIL
+# start is drawn in [1, CLIP/2 - 1], and an epoch holds 16/CLIP as many clips,
+# so the frames shown, and roughly the wall clock, are those of the 16-frame
+# arms, at 16/CLIP as many optimizer steps.
+#
+# HIGHRES=0 leaves ARKitScenes high-res out of the training mixture (the
+# validation sets are unchanged). Its loader refuses clips of more than 32
+# frames (arkitscenes.PARTITION_MIN_FRAMES): the low-res loader gives up every
+# scene with a laser-GT run of 32 frames to the high-res one, so a high-res
+# scene whose runs are all shorter than the clip would be sampled by neither.
+# Little is lost: its runs are short (6,010 16-frame clips in 186 scenes,
+# about 32 start frames a scene). So CLIP > 32 implies HIGHRES=0; the 16-frame
+# controls of a long-clip arm set it
+# too, so that the two train on the same datasets. The other four
+# datasets keep their epoch sizes. Scenes with a clip of 128 frames at stride
+# 1 (2026-12-18, jobs 6802086-89, eval_jd/clip_length_2026-12-18): ScanNet
+# 1199, ARKitScenes low-res 4135, TartanAir 369, ScanNet++ 143 (228 at 16).
+#
+# ACCUM=<clips> (default 1) is --accum-iter: the gradient of that many clips
+# per optimizer step. A long-clip arm takes one step per CLIP frames, so at the
+# same epochs it takes 16/CLIP as many steps as a 16-frame arm, at the same
+# learning rate. Its 16-frame controls therefore set ACCUM=CLIP/16: the same
+# frames per step, the same number of steps and the same warmup. What still
+# differs besides the clip length: the scenes long enough to give a clip
+# (ScanNet++ above), and the gradient across chunk boundaries.
+#
+# Arm 8 adds the ray head (depth_cond.rays: every patch's ray direction in
+# the frame's own camera, from the intrinsics alone, as an auxiliary loss) to
+# arm 2, its control. RAY_WEIGHT=<w> sets --ray-head.weight (unset: the
+# config's default). The loss is the angle in radians, so w x 0.035 is the
+# term at a 2 degree error: choose w against the depth loss of arm 2.
+#
+# OFFCENTRE=<fraction> (unset: 0) is --train-dataset.aug-offcentre for any
+# arm: each clip's crop is shifted off the principal point by up to that
+# fraction of the image size, the intrinsics with it. Without it every
+# training view's principal point is the image centre and the ray head is
+# only ever shown the focal length. It changes the depth training data too
+# (and narrows the field of view by up to 1 + 2 x fraction), so an arm with
+# it needs its control with it: arms 2 and 8 at the same OFFCENTRE.
+#
+#   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
+#   ACCUM=8 HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
 #
 # Every arm: the conv-stem encoder (PREFILL_CONV, the encoder sweep's best,
 # 960e8e2d2bc2b5cc, no edge loss), token injection, LoRA, tube-mask sparsity,
@@ -100,6 +166,9 @@
 #   sbatch --array=0-3 experiments/all_datasets_finetune/train_scale_token_sweep.sh
 #   REPO=<worktree> sbatch --array=0-3 ...   # before the branch is merged
 #   REPO=<worktree> sbatch --array=1-3 ...   # the median-target rerun of the token arms
+#   BENCH=0 REPO=<worktree> sbatch --array=4,5 ...   # the readout-target ablation
+#                             (BENCH=0: the end-of-run benchmark overran the
+#                             3-day limit in both earlier passes)
 #
 # Extra arguments go to finetune_depth.py after the ones above (the last
 # occurrence of a flag wins), e.g. a smoke run of two arms, a few steps each:
@@ -120,13 +189,28 @@
 
 set -euo pipefail
 
-ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux)
+CLIP=${CLIP:-16}
+ACCUM=${ACCUM:-1}
+HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
+[ "$CLIP" -le 32 ] || [ "$HIGHRES" = 0 ] \
+    || { echo "[fatal] ARKitScenes high-res has no clips of $CLIP frames (HIGHRES=0)"; exit 1; }
+
+ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
+           token_rec_fact_frame_median token_rec_fact_p90
+           window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray)
 COMMON="--depth-cond.encoder PREFILL_CONV --train.window 8 --train-dataset.num-views 16 --train.depth-dropout-p 0.5 --train.depth-dropout-last-start 7"
+FACT="--scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
+MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-weights 1 1 1 1"
 ARM_FLAGS=(
     "$COMMON --scale-token.no-enabled"
     "$COMMON --scale-token.enabled --scale-token.recurrent --scale-token.readout AUX"
     "$COMMON --scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
     "$COMMON --scale-token.enabled --scale-token.no-recurrent --scale-token.readout AUX"
+    "$COMMON $FACT --scale-token.target FRAME_MEDIAN_LOG"
+    "$COMMON $FACT --scale-token.target P90_LOG"
+    "$COMMON $MIXED --scale-token.no-enabled"
+    "$COMMON $MIXED $FACT"
+    "$COMMON $FACT --ray-head.enabled"
 )
 
 REPO=${REPO:-/nfs/home/jdosch1/brown-visual-computing/MeTRICS}  # a worktree before merge
@@ -149,6 +233,30 @@ BENCH_ROOT=${BENCH_ROOT:-/lustre/isaac24/proj/UTK0516/metrics_data/eval_jd/bench
 BENCH_ARGS=()
 [ "$BENCH" = 1 ] && BENCH_ARGS=(--bench.enabled --bench.root "$BENCH_ROOT")
 mkdir -p "$CKPT_DIR" "$REPO/logs"
+
+# overrides of the 16-frame, five-dataset recipe in the command below (the
+# last occurrence of a flag wins)
+LONG=()
+if [ "$CLIP" != 16 ]; then
+    LONG+=(--train-dataset.num-views "$CLIP"
+           --train.depth-dropout-last-start $((CLIP / 2 - 1)))
+fi
+[ -z "${OFFCENTRE:-}" ] || LONG+=(--train-dataset.aug-offcentre "$OFFCENTRE")
+[ -z "${RAY_WEIGHT:-}" ] || LONG+=(--ray-head.weight "$RAY_WEIGHT")
+# chunks only when there is more than one (a 17-frame clip would leave a
+# one-frame chunk, which finetune_depth refuses)
+[ "$CLIP" -le 16 ] || LONG+=(--train.bptt-chunk 16)
+EPOCH=($((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((750 * 16 / CLIP)))
+if [ "$HIGHRES" = 1 ]; then
+    LONG+=(--train-dataset.epoch-size "${EPOCH[@]}" $((375 * 16 / CLIP)))
+else
+    LONG+=(--train-dataset.root "$REBUILT/processed_scannetpp" "$DATA/processed_tartanair"
+                                "$DATA/processed_scannet" "$ARKIT_OUT/processed_arkitscenes"
+           --train-dataset.dataset SCANNETPP TARTANAIR SCANNET ARKITSCENES_LOWRES
+           --train-dataset.stride-range 1 1 1 1 1 1 1 1
+           --train-dataset.epoch-size "${EPOCH[@]}"
+           --train-dataset.highres-root None None None "$ARKIT_OUT/processed_arkitscenes_highres")
+fi
 
 # environment identical to train_all_datasets.sh (see its comments)
 export PATH=/nfs/home/jdosch1/.pyenv/versions/3.11.13/envs/metrics/bin:$PATH
@@ -226,7 +334,7 @@ for i in "${ARMS[@]}"; do
         --val-dataset.highres-root None "$ARKIT_OUT/processed_arkitscenes_highres" None None \
         --val-dataset.scannet-official-split val \
         --batch-size 1 \
-        --accum-iter 1 \
+        --accum-iter "$ACCUM" \
         --epochs 10 \
         --lr 1e-5 \
         --min-lr 1e-7 \
@@ -239,6 +347,7 @@ for i in "${ARMS[@]}"; do
         --num-workers 12 \
         --print-freq 10 \
         "${BENCH_ARGS[@]}" \
+        "${LONG[@]}" \
         "$@" \
         || echo "=== arm $i did not run to completion (exists or failed); continuing ==="
 done

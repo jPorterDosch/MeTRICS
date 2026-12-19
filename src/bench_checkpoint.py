@@ -68,8 +68,11 @@ def main(cfg: BenchCheckpointCfg) -> None:
     # named after the file actually loaded: --weights may name a .pth, which
     # wins over --checkpoint, and "auto" is not a checkpoint
     label = ckpt_path.stem.removeprefix("checkpoint-")
+    # a bounded cache gets its own directory: the unbounded scoring of the same
+    # checkpoint lives in bench_<label>/ and must not be overwritten
+    windowed = "" if cfg.bench.window is None else f"_w{cfg.bench.window}"
     out_dir = cfg.out_dir or str(
-        ckpt_path.parent / f"bench_{'base' if cfg.base else label}"
+        ckpt_path.parent / f"bench_{'base' if cfg.base else label}{windowed}"
     )
 
     Path(out_dir).mkdir(parents=True, exist_ok=True)

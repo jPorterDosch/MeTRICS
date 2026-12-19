@@ -123,6 +123,24 @@ class ScaleTarget(str, enum.Enum):
     # median of the log depth over every valid pixel so far (a running
     # histogram, exact to its bin width): the metric's own statistic
     MEDIAN_LOG = "median_log"
+    # the same median over the CURRENT frame's valid pixels only: what the
+    # per-frame scale s_t is measured against, with no memory of earlier views
+    FRAME_MEDIAN_LOG = "frame_median_log"
+    # 90th percentile of the log depth over every valid pixel so far: the far
+    # extent of the scene rather than its middle, which a new near object
+    # entering the view does not move
+    P90_LOG = "p90_log"
+
+
+class DepthDropout(str, enum.Enum):
+    """Shape of the sparse-depth dropout of a training clip
+    (scale_token.withhold_depth). Every kind leaves some frames fed and some
+    not; only TAIL always feeds frame 0."""
+
+    TAIL = "tail"  # fed, then nothing from a random frame on
+    LATE = "late"  # nothing, then fed from a random frame on
+    GAP = "gap"  # fed, nothing for at least half the clip, fed again
+    PERIODIC = "periodic"  # one or two fed frames every few, from a random offset
 
 
 class ScaleReadout(str, enum.Enum):
@@ -399,9 +417,19 @@ class TrainCondCfg:
     # clips of 10 frames and the parallel forward nothing is ever evicted,
     # which is the regime a recurrent scale token exists for.
     window: int | None = None
-    # Probability that a training clip loses its sparse depth from a random
-    # frame on (scale_token.withhold_depth_tail; training batches only). Every
-    # training clip is otherwise fed on every frame, so nothing ever asks the
+    # Truncated backpropagation through time: a training clip runs in chunks
+    # of this many frames, each with its own loss and backward pass; the KV
+    # cache and the scale state cross a chunk boundary detached, and the
+    # optimizer steps once per clip. The forward pass is that of the unbroken
+    # clip, so memory stays that of one chunk whatever the clip length. None:
+    # one backward pass over the whole clip. Needs train.window. The clip
+    # need not be a multiple of it: the last chunk is whatever is left, but
+    # not a single frame, which has no temporal loss (finetune_depth.main).
+    bptt_chunk: int | None = None
+    # Probability that a training clip loses its sparse depth on some frames
+    # (scale_token.withhold_depth; training batches only); the other
+    # 1 - depth_dropout_p of the clips stay fed on every frame, whatever
+    # depth_dropout_kinds lists. Without dropout nothing ever asks the
     # model to hold a scale without measurements -- the dropout the scale
     # token exists for.
     depth_dropout_p: float = 0.0
@@ -411,6 +439,15 @@ class TrainCondCfg:
     # persistent scale state is for -- so an early start trains it on more
     # frames (16-frame clips, W 8: start <= 7 leaves 8 - start such frames).
     depth_dropout_last_start: int | None = None
+    # Dropout shapes a cut clip draws from (DepthDropout). TAIL alone is the
+    # 2026-11 recipe, draw for draw; depth_dropout_last_start applies to TAIL
+    # only.
+    depth_dropout_kinds: list[DepthDropout] = field(
+        default_factory=lambda: [DepthDropout.TAIL]
+    )
+    # Relative frequency of each entry of depth_dropout_kinds among the cut
+    # clips (need not sum to 1); None: uniform.
+    depth_dropout_weights: list[float] | None = None
     # Output heads to fully unfreeze during fine-tuning, in BOTH injection
     # arms (the arms stay comparable because this knob is part of the hashed
     # manifest). The pretrained heads must be free to move for the output to
@@ -427,8 +464,27 @@ class TrainCondCfg:
 
     def validate(self) -> None:
         self.train_heads = [HeadType(h) for h in self.train_heads]
+        self.depth_dropout_kinds = [DepthDropout(k) for k in self.depth_dropout_kinds]
+        if not self.depth_dropout_kinds:
+            raise ValueError("train.depth_dropout_kinds must name at least one kind")
+        w = self.depth_dropout_weights
+        if w is not None and (
+            len(w) != len(self.depth_dropout_kinds)
+            or not all(math.isfinite(x) and x >= 0 for x in w)
+            or sum(w) <= 0
+        ):
+            raise ValueError(
+                "train.depth_dropout_weights needs one finite weight >= 0 per entry "
+                f"of depth_dropout_kinds, not all zero; got {w} for "
+                f"{[k.value for k in self.depth_dropout_kinds]}"
+            )
         if self.window is not None and self.window < 1:
             raise ValueError(f"train.window must be >= 1 or None, got {self.window}")
+        if self.bptt_chunk is not None and (self.bptt_chunk < 2 or self.window is None):
+            raise ValueError(
+                "train.bptt_chunk must be >= 2 frames and needs train.window, got "
+                f"bptt_chunk {self.bptt_chunk}, window {self.window}"
+            )
         if (
             self.depth_dropout_last_start is not None
             and self.depth_dropout_last_start < 1
@@ -492,7 +548,8 @@ class RayHeadCfg:
     inference, the depth output is unchanged."""
 
     enabled: bool = False
-    # weight of the (1 - cosine) loss against the intrinsics' directions
+    # weight of the angle (radians) to the intrinsics' directions
+    # (rays.ray_direction_loss)
     weight: float = 0.1
 
     def validate(self) -> None:

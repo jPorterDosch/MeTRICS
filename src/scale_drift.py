@@ -70,6 +70,12 @@ has no fed pixel), output pred * exp(m_t). A learned scale state has to beat
 this. `base+ema0.9` makes the RGB-only StreamVGGT metric from the same
 measurements, and its @DROP then applies.
 
+`LABEL=SOURCE[@...]+pin0` keeps frame 0 in the sliding window for good
+(the window then holds it and the last --window - 1 frames, the same number
+of frames); `+pinfed` keeps the first frame that is fed depth. This is the
+one part of an anchored cache (OVGGT's first-frame anchor) taken alone, at
+the sliding window's own size. Before `+ema` when both are given.
+
     python src/scale_drift.py --out <dir> --dropout-at 20 \\
         --curve "StreamVGGT=base" \\
         --curve "Ours (dropout @20)=<run>@20" \\
@@ -143,6 +149,7 @@ from eval.vda_benchmark import (  # noqa: E402
     model_to_gt,
 )
 from model_io import load_base_streamvggt, load_run_model  # noqa: E402
+from streamvggt.depth_cond.config import ScaleTarget  # noqa: E402
 from streamvggt.depth_cond.scale_token import running_log_scale  # noqa: E402
 
 DENSITY = 0.05
@@ -179,6 +186,7 @@ class Curve:
     drop: int | None  # first frame without sparse depth; None = always fed
     ema: float | None = None  # ALPHA of the +ema output correction; None = off
     fed: str | None = None  # `@fed:` schedule text (parse_schedule); None = no schedule
+    pin: str | None = None  # frame never evicted: "0", or "fed" (the first fed)
 
     @property
     def withholds(self) -> bool:
@@ -193,6 +201,12 @@ class Curve:
         if self.drop is not None:
             mask[self.drop :] = False
         return mask
+
+    def anchor_frame(self, n_frames: int) -> int | None:
+        """The frame a `+pin` curve keeps in its window for good; None = plain."""
+        if self.pin is None:
+            return None
+        return 0 if self.pin == "0" else int(np.flatnonzero(self.fed_mask(n_frames))[0])
 
     @property
     def is_base(self) -> bool:
@@ -282,12 +296,12 @@ def reference_frames(curve: Curve, n_frames: int, ref_frames: int) -> np.ndarray
 
 
 def parse_curve(spec: str) -> Curve:
-    """LABEL=SOURCE[@DROP | @fed:SCHEDULE][+emaALPHA]."""
+    """LABEL=SOURCE[@DROP | @fed:SCHEDULE][+pin0 | +pinfed][+emaALPHA]."""
     label, sep, rest = spec.partition("=")
     if not sep or not label or not rest:
         raise ValueError(
-            "--curve wants LABEL=SOURCE[@DROP | @fed:SCHEDULE][+emaALPHA], "
-            f"got {spec!r}"
+            "--curve wants LABEL=SOURCE[@DROP | @fed:SCHEDULE][+pin0 | +pinfed]"
+            f"[+emaALPHA], got {spec!r}"
         )
     rest, plus, alpha = rest.partition("+ema")
     ema = None
@@ -298,16 +312,20 @@ def parse_curve(spec: str) -> Curve:
             raise ValueError(f"--curve {spec!r}: +ema wants an ALPHA, e.g. +ema0.9")
         if not 0.0 <= ema < 1.0:
             raise ValueError(f"--curve {spec!r}: ALPHA must be in [0, 1)")
+    rest, plus, pin = rest.partition("+pin")
+    if plus and pin not in ("0", "fed"):
+        raise ValueError(f"--curve {spec!r}: +pin0 or +pinfed, not +pin{pin}")
+    pin = pin if plus else None
     source, at, drop = rest.rpartition("@") if "@" in rest else (rest, "", "")
     if at and drop.startswith("fed:"):
         schedule = drop[len("fed:") :]
         parse_schedule(schedule)  # refused here, not after the models load
-        return Curve(label, source, None, ema, schedule)
+        return Curve(label, source, None, ema, schedule, pin)
     if at and not drop.isdigit():
         raise ValueError(
             f"--curve {spec!r}: after @ comes a DROP frame index or fed:SCHEDULE"
         )
-    return Curve(label, source, int(drop) if at else None, ema)
+    return Curve(label, source, int(drop) if at else None, ema, pin=pin)
 
 
 def ema_correct(pred: np.ndarray, views: list[dict], alpha: float) -> np.ndarray:
@@ -385,17 +403,25 @@ def load_curve_model(
 def curve_depth(
     curve: Curve, model, views: list[dict], window: int, amp, scale_out=None
 ) -> np.ndarray:
-    """[S, h, w] model-grid depth of one streamed curve: the sliding window,
-    or OVGGT's cache for an `ovggt:` curve; plus the curve's EMA correction
-    if it has one. `scale_out`: eval.streaming_window.stream_depth's (the
-    sliding window only)."""
+    """[S, h, w] model-grid depth of one streamed curve: the sliding window
+    (with its `+pin` frame never evicted), or OVGGT's cache for an `ovggt:`
+    curve; plus the curve's EMA correction if it has one. `scale_out`:
+    eval.streaming_window.stream_depth's (the sliding window only)."""
     if curve.is_ovggt:
         from eval import ovggt_cache
 
         pred = ovggt_cache.stream_depth(*model, views, amp)
     else:
-        pred = stream_depth(model, views, window, amp, scale_out)
+        anchor = curve.anchor_frame(len(views))
+        pred = stream_depth(model, views, window, amp, scale_out, anchor)
     return pred if curve.ema is None else ema_correct(pred, views, curve.ema)
+
+
+def readout_target(model) -> ScaleTarget:
+    """The statistic a curve's scale token was trained to read out; the
+    running median for a model without one."""
+    st = getattr(getattr(model, "cfg", None), "scale_token", None)
+    return st.target if st is not None and st.enabled else ScaleTarget.MEDIAN_LOG
 
 
 def hold_depth(depth: np.ndarray, mask: np.ndarray, drop: int | None):
@@ -774,14 +800,19 @@ def _column(series: dict, name: str) -> np.ndarray:
 def run_dropout(args, curves, models, seqs, spec, bench, device):
     """Besides the scale rows: what the scale token held on every frame
     (readout_log, token_norm; NaN for a curve without one) next to scene_log,
-    the readout's own training target on the full GT (the running median log
-    depth of the scene so far, depth_cond.scale_token.running_log_scale) --
-    the same for every curve of a clip, whatever depth it was fed."""
+    the readout's own training target on the full GT (scale_token.target of
+    the curve's run, the running median log depth for a curve without a
+    token; depth_cond.scale_token.running_log_scale), whatever depth the
+    curve was fed."""
     rows = []
     for n, seq in enumerate(seqs):
         gt, views, scored, _, box = _clip(seq, spec, bench, device)
-        scene = running_log_scale(views)[0].cpu().numpy()  # before any dropout
+        scenes = {}  # readout target -> [S], on the views before any dropout
         for curve in curves:
+            target = readout_target(models[curve.label][0])
+            if target not in scenes:
+                scenes[target] = running_log_scale(views, target)[0].cpu().numpy()
+            scene = scenes[target]
             held = {}
             # shallow per-view copies: withhold_depth replaces tensors, never
             # writes into them, so the next curve still sees the full draw
@@ -832,8 +863,9 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
 def plot_scale_token(args, curves, series, out: Path) -> list[dict]:
     """scale_token.png: what the scale token holds against the scene's scale,
     for the curves that have one. Top: the readout's error, readout_log -
-    scene_log, over the clip (0 = the token's estimate is the running median
-    log depth of the scene). Middle: the token's L2 norm. Bottom: readout
+    scene_log, over the clip (0 = the token's estimate is its own training
+    target on the scene; run_dropout: curves trained on different targets are
+    each measured against their own). Middle: the token's L2 norm. Bottom: readout
     against scene scale per clip, on the last fed frame and the last frame.
     Returns each curve's numbers for summary.json ([] and no figure when no
     curve has a token)."""
@@ -1755,6 +1787,19 @@ def validate(args, curves, clip_len: int) -> None:
             raise ValueError(
                 f"{c.label}: @fed:{c.fed} feeds {int(fed.sum())} of the clip's "
                 f"{clip_len} frames; it must feed some and withhold some"
+            )
+    for c in curves:
+        if c.pin is None:
+            continue
+        if c.is_ovggt or c.is_cache_arm or c.is_promptda:
+            raise ValueError(f"{c.label}: +pin applies to the sliding window only")
+        if c.pin == "fed" and not c.takes_depth:
+            raise ValueError(
+                f"{c.label}: +pinfed needs a curve that takes sparse depth"
+            )
+        if args.window < 2:
+            raise ValueError(
+                "+pin needs --window >= 2 (the pinned frame and the newest)"
             )
     if any(c.is_cache_arm and c.ema is not None for c in curves):
         # run_dropout streams a cache arm through its own loop: no fed depth

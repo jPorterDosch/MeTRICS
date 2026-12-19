@@ -81,6 +81,10 @@ class DatasetConfig:
     flip; a no-op when ``stride_range`` has ``lo == hi``."""
     seq_aug_crop: bool = False
     """Use one shared crop delta across a sampled sequence."""
+    aug_offcentre: float = 0.0
+    """Shift each clip's crop off the principal point by up to this fraction
+    of the image size, the intrinsics with it (0: every view's principal point
+    is the image centre). See BaseMultiViewDataset."""
     n_corres: int = 0
     """Number of correspondences to extract per view (0 disables it)."""
     nneg: int = 0
@@ -191,6 +195,7 @@ class DatasetConfig:
             is_metric=self.is_metric,
             aug_crop=self.aug_crop,
             seq_aug_crop=self.seq_aug_crop,
+            aug_offcentre=self.aug_offcentre,
             n_corres=self.n_corres,
             nneg=self.nneg,
             transform=self._resolve_transform(),
@@ -291,6 +296,7 @@ class MultiDatasetConfig:
     individual dataset's capture rate -- that is what ``stride_range`` is for,
     which is why only that one is per-dataset."""
     seq_aug_crop: bool = False
+    aug_offcentre: float = 0.0
     n_corres: int = 0
     nneg: int = 0
     transform: TransformName = TransformName.IMGNORM
@@ -344,6 +350,7 @@ class MultiDatasetConfig:
                 aug_crop=self.aug_crop,
                 regular_stride=self.regular_stride,
                 seq_aug_crop=self.seq_aug_crop,
+                aug_offcentre=self.aug_offcentre,
                 n_corres=self.n_corres,
                 nneg=self.nneg,
                 transform=self.transform,

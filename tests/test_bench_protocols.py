@@ -509,3 +509,22 @@ class SparseFitDisparitySpaceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_windowed_scoring_does_not_replace_an_unbounded_one(tmp_path) -> None:
+    import json
+
+    import pytest
+
+    from bench_eval import refuse_other_window
+
+    refuse_other_window(str(tmp_path), 8)  # nothing scored yet
+    # results older than bench.window have no such key: the unbounded cache
+    (tmp_path / "bench_results.json").write_text(json.dumps({"config": {}}))
+    refuse_other_window(str(tmp_path), None)
+    with pytest.raises(FileExistsError):
+        refuse_other_window(str(tmp_path), 8)
+    (tmp_path / "bench_results.json").write_text(json.dumps({"config": {"window": 8}}))
+    refuse_other_window(str(tmp_path), 8)
+    with pytest.raises(FileExistsError):
+        refuse_other_window(str(tmp_path), None)

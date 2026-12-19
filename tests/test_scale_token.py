@@ -18,6 +18,7 @@ import streamvggt.depth_cond.model as model_module
 from eval.streaming_window import stream_depth
 from streamvggt.depth_cond.config import (
     DepthCondCfg,
+    DepthDropout,
     EncoderType,
     InjectionType,
     LoRACfg,
@@ -30,8 +31,10 @@ from streamvggt.depth_cond.config import (
 )
 from streamvggt.depth_cond.model import MetricStreamVGGT
 from streamvggt.depth_cond.scale_token import (
+    _fed_frames,
     running_log_scale,
     scale_readout_loss,
+    withhold_depth,
     withhold_depth_tail,
 )
 from streamvggt.heads.camera_head import CameraHead
@@ -40,7 +43,9 @@ from streamvggt.models.aggregator import Aggregator
 from streamvggt.models.streamvggt import (
     RayDirectionHead,
     ScaleReadoutHead,
+    StreamCarry,
     StreamVGGT,
+    truncate_kv_anchored,
 )
 
 H, W, DIM = 42, 56, 32
@@ -341,6 +346,61 @@ def test_windowed_forward_matches_windowed_inference(monkeypatch):
     }
 
 
+def test_chunked_forward_is_the_unbroken_stream_with_the_gradient_cut(monkeypatch):
+    m = metric_model(
+        monkeypatch, ScaleTokenCfg(enabled=True, recurrent=True), window=2
+    ).eval()
+    with torch.no_grad():
+        m.model.aggregator.scale_carry.proj.weight.normal_(std=0.1)
+        m.conditioner.token_proj.weight.normal_(std=0.1)
+    fs = fed_frames(S=6)
+    whole = m(fs)
+    carry, parts = StreamCarry(), []
+    for a in range(0, 6, 2):
+        parts.append(m(fs[a : a + 2], carry=carry))
+        assert not carry.scale_prev.requires_grad
+        assert not any(x.requires_grad for kv in carry.past_kv for x in kv)
+        assert carry.past_kv[0][0].shape[2] == 2  # the window, not the clip
+    chunked = torch.cat([depth_of(p) for p in parts], 1)
+    # same values as one pass: a boundary is invisible to the forward
+    assert torch.allclose(chunked, depth_of(whole), rtol=1e-4, atol=1e-6)
+    readouts = [r["scale_log"] for p in parts for r in p.ress]
+    for a, b in zip(readouts, [r["scale_log"] for r in whole.ress], strict=True):
+        assert torch.allclose(a, b, rtol=1e-4, atol=1e-6)
+    # the last chunk's loss reaches the carry projection (frames 4-5 read the
+    # carried state) but nothing a previous chunk computed
+    carry_w = m.model.aggregator.scale_carry.proj.weight
+    (g_chunk,) = torch.autograd.grad(depth_of(parts[-1]).sum(), carry_w)
+    (g_whole,) = torch.autograd.grad(depth_of(whole)[:, 4:].sum(), carry_w)
+    assert g_chunk.abs().sum() > 0
+    assert not torch.allclose(g_chunk, g_whole, rtol=1e-3, atol=0)
+    # a carry is a streaming-forward thing
+    with pytest.raises(ValueError):
+        metric_model(monkeypatch, ScaleTokenCfg())(fed_frames(), carry=StreamCarry())
+    with pytest.raises(ValueError):
+        TrainCondCfg(bptt_chunk=16).validate()  # no window
+    with pytest.raises(ValueError):
+        TrainCondCfg(bptt_chunk=1, window=8).validate()
+    TrainCondCfg(bptt_chunk=16, window=8).validate()
+
+
+def test_readout_loss_of_the_chunks_adds_up_to_the_clips():
+    torch.manual_seed(0)
+    views = [{"depthmap": torch.rand(2, 4, 4) * 5 + 0.5} for _ in range(6)]
+    preds = [{"scale_log": torch.randn(2)} for _ in range(6)]
+    for target in ScaleTarget:
+        whole = scale_readout_loss(preds, views, target)
+        parts = [
+            scale_readout_loss(preds[a : a + 2], views, target, a) for a in (0, 2, 4)
+        ]
+        assert torch.isclose(whole, sum(parts) / 3)
+        # a clip that is not a multiple of the chunk: a shorter last chunk
+        uneven = [
+            scale_readout_loss(preds[a : a + 4], views, target, a) for a in (0, 4)
+        ]
+        assert torch.isclose(whole, (4 * uneven[0] + 2 * uneven[1]) / 6)
+
+
 # ---------------------------------------------------------------------------
 # training-side helpers
 # ---------------------------------------------------------------------------
@@ -444,3 +504,153 @@ def test_depth_dropout_keeps_frame_0_and_cuts_a_tail():
         start = fed.index(False)  # fed up to `start`, never after
         assert not any(fed[start:]) and all(fed[:start])
         assert all(float(x["sparse_depth"][b].abs().sum()) == 0 for x in v[start:])
+
+
+# ---------------------------------------------------------------------------
+# dropout kinds, readout targets, the anchored window
+# ---------------------------------------------------------------------------
+def _sparse_views(B, S):
+    return [
+        {
+            "sparse_depth": torch.ones(B, 2, 2),
+            "sparse_depth_mask": torch.ones(B, 2, 2, dtype=torch.bool),
+        }
+        for _ in range(S)
+    ]
+
+
+def test_tail_only_dropout_is_the_old_recipe_draw_for_draw():
+    torch.manual_seed(3)
+    old = _sparse_views(8, 16)
+    withhold_depth_tail(old, 0.5, 7)
+    torch.manual_seed(3)
+    new = _sparse_views(8, 16)
+    withhold_depth(new, 0.5, ["tail"], 7)
+    for a, b in zip(old, new, strict=True):
+        assert torch.equal(a["sparse_depth_mask"], b["sparse_depth_mask"])
+        assert torch.equal(a["sparse_depth"], b["sparse_depth"])
+
+
+@pytest.mark.parametrize("S", [4, 5, 8, 16, 64])
+def test_every_dropout_kind_feeds_some_frames_and_withholds_some(S):
+    torch.manual_seed(0)
+    for kind in DepthDropout:
+        for _ in range(200):
+            fed = _fed_frames(kind, S, None, "cpu")
+            assert fed.shape == (S,) and fed.any() and not fed.all()
+            first_fed, first_unfed = (
+                int(fed.long().argmax()),
+                int((~fed).long().argmax()),
+            )
+            if kind is DepthDropout.TAIL:
+                assert fed[:first_unfed].all() and not fed[first_unfed:].any()
+            elif kind is DepthDropout.LATE:  # starts without depth, then keeps it
+                assert 1 <= first_fed <= S // 2 and fed[first_fed:].all()
+            elif kind is DepthDropout.GAP:  # fed at both ends, a long hole between
+                assert fed[0] and fed[-1] and int((~fed).sum()) >= S // 2
+            else:
+                assert float(fed.float().mean()) <= 0.5
+
+
+def test_dropout_kinds_zero_exactly_the_unfed_frames():
+    torch.manual_seed(0)
+    v = _sparse_views(32, 16)
+    kinds = [DepthDropout.LATE, DepthDropout.GAP, DepthDropout.PERIODIC]
+    assert withhold_depth(v, 1.0, kinds) == 32
+    fed = torch.stack([x["sparse_depth_mask"][:, 0, 0] for x in v], 1)  # [32, 16]
+    depth = torch.stack([x["sparse_depth"][:, 0, 0] for x in v], 1)
+    assert torch.equal(depth > 0, fed)
+    assert bool(fed.any(1).all()) and bool((~fed).any(1).all())
+    assert bool((~fed[:, 0]).any())  # some clips start without depth
+    untouched = _sparse_views(2, 16)
+    assert withhold_depth(untouched, 0.0, ["late"]) == 0
+    assert all(x["sparse_depth_mask"].all() for x in untouched)
+    with pytest.raises(ValueError):
+        withhold_depth(_sparse_views(1, 3), 1.0, ["late"])
+    with pytest.raises(ValueError):
+        TrainCondCfg(depth_dropout_kinds=[]).validate()
+    cfg = TrainCondCfg(depth_dropout_kinds=["gap", "late"])
+    cfg.validate()
+    assert cfg.depth_dropout_kinds == [DepthDropout.GAP, DepthDropout.LATE]
+
+
+def test_dropout_weights_set_each_kinds_frequency():
+    kinds = [DepthDropout.LATE, DepthDropout.GAP]  # LATE alone leaves frame 0 unfed
+    torch.manual_seed(0)
+    for weights, share in (([1, 0], 1.0), ([0, 1], 0.0), ([3, 1], 0.75), (None, 0.5)):
+        v = _sparse_views(2000, 16)
+        assert withhold_depth(v, 1.0, kinds, None, weights) == 2000
+        late = float((~v[0]["sparse_depth_mask"][:, 0, 0]).float().mean())
+        assert abs(late - share) < 0.05
+    for bad in ([1.0], [0.0, 0.0], [-1.0, 2.0], [float("nan"), 1.0]):
+        with pytest.raises(ValueError):
+            TrainCondCfg(
+                depth_dropout_kinds=kinds, depth_dropout_weights=bad
+            ).validate()
+    TrainCondCfg(depth_dropout_kinds=kinds, depth_dropout_weights=[3, 1]).validate()
+
+
+def test_readout_targets_frame_median_and_p90():
+    # frame 0: four pixels at 1 m; frame 1: four at 4 m
+    views = [
+        {"depthmap": torch.full((1, 2, 2), 1.0)},
+        {"depthmap": torch.full((1, 2, 2), 4.0)},
+    ]
+    near, far = math.log(1.0), math.log(4.0)
+
+    def close(t, want):
+        return all(abs(float(a) - b) < 0.0051 for a, b in zip(t[0], want, strict=True))
+
+    assert close(running_log_scale(views), (near, near))  # half of 8 px are at 1 m
+    assert close(running_log_scale(views, ScaleTarget.FRAME_MEDIAN_LOG), (near, far))
+    assert close(running_log_scale(views, "p90_log"), (near, far))
+    late = [
+        {"depthmap": torch.zeros(1, 1, 2)},
+        {"depthmap": torch.full((1, 1, 2), 4.0)},
+    ]
+    for target in (ScaleTarget.FRAME_MEDIAN_LOG, ScaleTarget.P90_LOG):
+        out = running_log_scale(late, target)
+        assert torch.isnan(out[0, 0]) and abs(float(out[0, 1]) - far) < 0.0051
+
+
+def test_anchored_cut_keeps_one_frame_for_good():
+    k = torch.arange(6.0).reshape(1, 1, 6, 1, 1)
+    frames_of = lambda kv: kv[0][0][0, 0, :, 0, 0].tolist()  # noqa: E731
+    kv, at = truncate_kv_anchored([(k, k), None], 4, None)
+    assert frames_of(kv) == [2, 3, 4, 5] and at is None and kv[1] is None
+    kv, at = truncate_kv_anchored([(k, k), None], 4, 0)
+    assert frames_of(kv) == [0, 3, 4, 5] and at == 0 and kv[1] is None
+    kv, at = truncate_kv_anchored([(k, k)], 4, 3)  # the plain cut keeps frame 3
+    assert frames_of(kv) == [2, 3, 4, 5] and at == 1
+    short = k[:, :, :3]
+    kv, at = truncate_kv_anchored([(short, short)], 4, 2)  # nothing to cut yet
+    assert frames_of(kv) == [0, 1, 2] and at == 2
+
+
+@torch.no_grad()
+def test_stream_depth_anchor_keeps_its_frame_in_the_window():
+    m = tiny()
+    fs = frames(S=5)
+    plain = stream_depth(m, fs, window=2, amp=False)
+    pinned = stream_depth(m, fs, window=2, amp=False, anchor=0)
+    # window 2: frame 2 still sees frames 0 and 1 either way; frame 3 sees
+    # {1, 2} plain and {0, 2} pinned
+    np.testing.assert_array_equal(plain[:3], pinned[:3])
+    assert np.abs(plain[3] - pinned[3]).max() > 0
+    # a window that never evicts is the unbounded stream, pinned or not
+    np.testing.assert_array_equal(
+        stream_depth(m, fs, window=5, amp=False, anchor=2),
+        stream_depth(m, fs, window=None, amp=False),
+    )
+
+
+def test_inference_window_reaches_the_streaming_loop(monkeypatch):
+    m = metric_model(monkeypatch, ScaleTokenCfg()).eval()
+    with torch.no_grad():
+        m.conditioner.token_proj.weight.normal_(std=0.1)
+        fs = fed_frames(S=5)
+        full = depth_of(m.inference(fs))
+        m.inference_window = 1
+        cut = depth_of(m.inference(fs))
+    assert torch.equal(full[:, :2], cut[:, :2])  # frame 1 still sees frame 0
+    assert (full[:, 2] - cut[:, 2]).abs().max() > 0

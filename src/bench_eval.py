@@ -123,6 +123,10 @@ class BenchmarkCfg:
     """The density whose streaming pass is snapshotted; must be swept."""
     image_size: int = 518
     """Long side the model runs at (dust3r load_images_for_eval convention)."""
+    window: int | None = None
+    """KV cache window of the streaming pass, in frames. None: unbounded, as
+    every row before 2026-12. A run trained with train.window was scored with
+    more cached frames than it ever trained on; this scores it as deployed."""
     seed: int = 42
     """Seed of every sparse-depth draw (and SPOT hold-out). Part of the
     benchmark, NOT the training seed: every checkpoint and every baseline arm
@@ -166,6 +170,8 @@ class BenchmarkCfg:
             raise ValueError(
                 f"bench.datasets has unknown entries {unknown}; known: {list(SPECS)}"
             )
+        if self.window is not None and self.window < 1:
+            raise ValueError(f"bench.window must be >= 1 or None, got {self.window}")
         if not self.datasets:
             raise ValueError("bench.datasets is empty")
         if not self.densities:
@@ -738,6 +744,24 @@ def tae_window(
     return win, gt[lo:hi], sl
 
 
+def refuse_other_window(output_dir: str, window: int | None) -> None:
+    """Raise when <output_dir>/bench_results.json was scored with another KV
+    cache window (bench.window; None, also for results older than the option,
+    is the unbounded cache). The two are different rows of a table, and a
+    table reads the file by its path alone."""
+    prior = Path(output_dir) / "bench_results.json"
+    if not prior.exists():
+        return
+    with open(prior) as f:
+        scored = json.load(f).get("config", {}).get("window")
+    if scored != window:
+        raise FileExistsError(
+            f"{prior} was scored with bench.window={scored}; this scoring has "
+            f"bench.window={window} and would replace it. Give it another "
+            "output directory."
+        )
+
+
 def run_benchmark(
     model: torch.nn.Module,
     accelerator: Accelerator,
@@ -773,6 +797,7 @@ def run_benchmark(
             f"({provenance['autocast_dtype']} autocast)"
         )
     cfg.validate()
+    refuse_other_window(output_dir, cfg.window)
     missing = bench_root_ok(cfg.root, cfg.datasets, cfg.tae_datasets)
     missing += spot_missing(cfg)
     if missing:
@@ -783,6 +808,12 @@ def run_benchmark(
         )
     net = accelerator.unwrap_model(model)
     net.eval()
+    if cfg.window is not None:
+        if not hasattr(net, "inference_window"):
+            raise ValueError(
+                "bench.window needs a MetricStreamVGGT (its inference_window)"
+            )
+        net.inference_window = cfg.window
     device = accelerator.device
     rank, world = accelerator.process_index, accelerator.num_processes
     patch, seed = cfg.patch_size, cfg.seed

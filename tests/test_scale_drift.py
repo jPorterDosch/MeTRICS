@@ -641,3 +641,47 @@ def test_dropout_summary_splits_error_by_feed_and_plots_accuracy(tmp_path) -> No
     assert len(curve["abs_rel_median"]) == 8
     assert (tmp_path / "accuracy.png").stat().st_size > 0
     assert (tmp_path / "scale_drift.png").stat().st_size > 0
+
+
+def test_parse_curve_pin_and_its_anchor_frame() -> None:
+    c = SD.parse_curve("Pin=/runs/x@20+pin0")
+    assert (c.source, c.drop, c.pin, c.anchor_frame(192)) == ("/runs/x", 20, "0", 0)
+    c = SD.parse_curve("Pin=/runs/x@fed:30-50+pinfed+ema0.9")
+    assert (c.fed, c.pin, c.ema, c.anchor_frame(192)) == ("30-50", "fed", 0.9, 30)
+    plain = SD.parse_curve("P=/runs/x@20")
+    assert plain.pin is None and plain.anchor_frame(192) is None
+    with pytest.raises(ValueError):
+        SD.parse_curve("x=/runs/x+pin3")
+
+
+def test_validate_checks_pins() -> None:
+    import argparse
+
+    args = dict(experiment="dropout", window=8, ref_frames=20, dropout_at=None)
+    ok = [SD.parse_curve("P=/runs/x@20+pin0"), SD.parse_curve("B=base+pin0")]
+    SD.validate(argparse.Namespace(**args), ok, 192)
+    for curves, change in (
+        ([SD.parse_curve("O=ovggt:/runs/x@20+pin0")], {}),  # OVGGT has its own cache
+        ([SD.parse_curve("C=ovggt+pin0")], {}),
+        ([SD.parse_curve("D=promptda+pin0")], {}),
+        ([SD.parse_curve("B=base+pinfed")], {}),  # nothing is fed to base
+        (ok, {"window": 1}),
+    ):
+        with pytest.raises(ValueError):
+            SD.validate(argparse.Namespace(**{**args, **change}), curves, 192)
+
+
+def test_readout_target_of_a_curve_model() -> None:
+    from types import SimpleNamespace as NS
+
+    from streamvggt.depth_cond.config import ScaleTarget, ScaleTokenCfg
+
+    token = NS(
+        cfg=NS(scale_token=ScaleTokenCfg(enabled=True, target=ScaleTarget.P90_LOG))
+    )
+    assert SD.readout_target(token) is ScaleTarget.P90_LOG
+    no_token = NS(cfg=NS(scale_token=ScaleTokenCfg()))
+    assert SD.readout_target(no_token) is ScaleTarget.MEDIAN_LOG
+    assert (
+        SD.readout_target((object(), object())) is ScaleTarget.MEDIAN_LOG
+    )  # ovggt: pair

@@ -100,6 +100,7 @@ class BaseMultiViewDataset(EasyDataset):
         nneg=0,
         seed=None,
         seq_aug_crop=False,
+        aug_offcentre=0.0,
     ):
         assert num_views is not None, "undefined num_views"
         self.num_views = num_views
@@ -138,6 +139,17 @@ class BaseMultiViewDataset(EasyDataset):
         self.aug_crop = aug_crop
         self.seed = seed
         self.seq_aug_crop = seq_aug_crop
+        # Off-centre crops: every crop below is centred on the principal
+        # point, so without this each view's (cx, cy) is the image centre and
+        # only the focal length varies. With aug_offcentre = a > 0 the crop is
+        # shifted by up to a x (width, height), one draw per clip (a camera's
+        # principal point does not move within a video), and the intrinsics
+        # with it. The shifted crop needs a margin of twice the shift, taken by
+        # zooming in: the field of view narrows by up to 1 + 2a.
+        if not 0.0 <= aug_offcentre <= 0.25:
+            raise ValueError(f"aug_offcentre must be in [0, 0.25], got {aug_offcentre}")
+        self.aug_offcentre = aug_offcentre
+        self.principal_shift = np.zeros(2)  # this clip's draw, in image sizes
         # Per-clip frame stride (lo, hi): one stride is drawn uniformly in
         # [lo, hi] per clip (see get_seq_from_start_id). (1, 1) is exactly
         # consecutive frames. TEST is pinned to (1, 1): under a stochastic
@@ -381,6 +393,10 @@ class BaseMultiViewDataset(EasyDataset):
 
         if self.aug_crop > 1 and self.seq_aug_crop:
             self.delta_target_resolution = self._rng.integers(0, self.aug_crop)
+        if self.aug_offcentre > 0:  # no draw otherwise: the stream is unchanged
+            self.principal_shift = self._rng.uniform(
+                -self.aug_offcentre, self.aug_offcentre, 2
+            )
 
         # over-loaded code
         resolution = self._resolutions[
@@ -505,6 +521,10 @@ class BaseMultiViewDataset(EasyDataset):
 
         # high-quality Lanczos down-scaling
         target_resolution = np.array(resolution)
+        # the clip's off-centre shift in pixels of the output, and the margin
+        # that leaves room for it on either side
+        shift = np.round(self.principal_shift * target_resolution).astype(int)
+        target_resolution += 2 * np.abs(shift)
         if self.aug_crop > 1:
             target_resolution += (
                 rng.integers(0, self.aug_crop)
@@ -516,8 +536,11 @@ class BaseMultiViewDataset(EasyDataset):
         )
 
         # actual cropping (if necessary) with bilinear interpolation
+        # centred (half the margin on either side), then moved by the shift:
+        # the principal point lands at centre - shift
+        margins = np.asarray(image.size) - resolution
         intrinsics2 = cropping.camera_matrix_of_crop(
-            intrinsics, image.size, resolution, offset_factor=0.5
+            intrinsics, image.size, resolution, offset=0.5 * margins + shift
         )
         crop_bbox = cropping.bbox_from_intrinsics_in_out(
             intrinsics, intrinsics2, resolution

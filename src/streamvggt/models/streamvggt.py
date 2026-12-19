@@ -18,6 +18,18 @@ class StreamVGGTOutput(ModelOutput):
     ress: Optional[List[dict]] = None
     views: Optional[torch.Tensor] = None
 
+class StreamCarry:
+    """The state a stream hands from one chunk to the next
+    (StreamVGGT.inference's `carry`): the KV cache and the scale state, both
+    detached. A plain object, not a dict: DistributedDataParallel rebuilds a
+    dict argument on its way to forward(), and the state written into the
+    copy would be lost."""
+
+    def __init__(self):
+        self.past_kv = None  # None: the stream has not started
+        self.scale_prev = None
+
+
 class ScaleReadoutHead(nn.Module):
     """[..., 2C] last-layer scale token -> [...] log scale. The last layer is
     zero-init, so the readout starts at 0: a factorised output starts as the
@@ -229,7 +241,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
     def inference(self, frames, query_points: torch.Tensor = None, past_key_values=None,
                   depth_token_feats_list=None, depth_head_residuals_list=None,
                   frame_times_ms=None, window=None, patch_tokens_list=None,
-                  depth_only=False):
+                  depth_only=False, carry=None):
         """Streaming inference with the causal KV cache.
 
         depth_token_feats_list / depth_head_residuals_list: optional per-frame
@@ -253,7 +265,16 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         depth_only: run the depth head alone (and the scale readout): no
         camera, point or track head, and no such keys in the results. For the
         windowed training forward, whose losses and validation read depth only.
+        carry: a StreamCarry that makes this call one chunk of a longer stream
+        (truncated backpropagation through time, depth_cond train.bptt_chunk).
+        Non-empty: the stream resumes from the KV cache and scale state a
+        previous call left in it. On return it holds this call's,
+        DETACHED: the next chunk sees the same values as an unbroken pass, and
+        its gradient stops at the boundary. depth_only streams only (the
+        camera head's own cache is not carried).
         """
+        if carry is not None and not depth_only:
+            raise ValueError("carry needs depth_only: the camera cache is not carried")
         if depth_token_feats_list is not None and len(depth_token_feats_list) != len(frames):
             raise ValueError(
                 f"depth_token_feats_list has {len(depth_token_feats_list)} entries "
@@ -273,6 +294,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         all_ress = []
         processed_frames = []
         scale_prev = None
+        if carry is not None and carry.past_kv is not None:
+            past_key_values, scale_prev = carry.past_kv, carry.scale_prev
 
         # CUDA events rather than a per-frame synchronize(): they are enqueued on
         # the stream like kernels, so the CPU keeps running ahead and the loop we
@@ -385,6 +408,13 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         elif timing:
             frame_times_ms.extend(host_times)
 
+        if carry is not None:
+            carry.past_kv = [
+                None if kv is None else tuple(x.detach() for x in kv)
+                for kv in past_key_values
+            ]
+            carry.scale_prev = None if scale_prev is None else scale_prev.detach()
+
         output = StreamVGGTOutput(ress=all_ress, views=processed_frames)
         return output
 
@@ -397,3 +427,24 @@ def truncate_kv(past_kv: list, window: int) -> list:
         None if kv is None else (kv[0][:, :, -window:], kv[1][:, :, -window:])
         for kv in past_kv
     ]
+
+
+def truncate_kv_anchored(
+    past_kv: list, window: int, anchor: int | None
+) -> tuple[list, int | None]:
+    """truncate_kv that never evicts one frame: `anchor` is that frame's index
+    on the cache's frame axis (None: plain truncate_kv). Keeps the anchor and
+    the last `window - 1` frames, so the cache holds `window` frames either
+    way. Returns the cut cache and the anchor's index in it."""
+    n = next((kv[0].shape[2] for kv in past_kv if kv is not None), 0)
+    if anchor is None:
+        return truncate_kv(past_kv, window), None
+    if anchor >= n - window:  # the plain cut keeps it
+        return truncate_kv(past_kv, window), anchor - max(n - window, 0)
+    keep = torch.tensor([anchor, *range(n - window + 1, n)])
+    return [
+        None
+        if kv is None
+        else tuple(x.index_select(2, keep.to(x.device)) for x in kv)
+        for kv in past_kv
+    ], 0

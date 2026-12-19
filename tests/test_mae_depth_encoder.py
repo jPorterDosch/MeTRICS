@@ -101,8 +101,9 @@ class TinyBackbone(nn.Module):
         depth_token_feats_list=None,
         depth_head_residuals_list=None,
         frame_times_ms=None,
+        window=None,
     ):
-        del frame_times_ms
+        del frame_times_ms, window
         images = self._images(frames)
         for s in range(images.shape[1]):
             token = (
