@@ -210,3 +210,56 @@ def test_pinhole_fit_is_not_biased_by_noise_and_refuses_backward_rays():
     # no spread: an infinite focal length
     ahead = torch.tensor([0.0, 0.0, 1.0]).expand_as(exact)
     assert torch.isinf(intrinsics_from_rays(ahead, hw, PATCH)[0]).all()
+
+
+def test_loss_is_the_angle_and_its_gradient_does_not_vanish_or_blow_up():
+    hw = (28, 42)
+    K = _K(hw=hw).expand(1, 3, 3)
+    views = [{"img": torch.zeros(1, 3, *hw), "camera_intrinsics": K}]
+    target = ray_directions(K, hw, PATCH)
+
+    def turned(deg):  # every ray rotated about the y axis
+        c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        R = torch.tensor([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+        return (target @ R.T).requires_grad_()
+
+    grads = {}
+    for deg in (0.0, 0.5, 2.0, 20.0):
+        dirs = turned(deg)
+        loss = ray_direction_loss([{"ray_dirs": dirs}], views, PATCH)
+        assert abs(float(loss) - math.radians(deg)) < 1e-4
+        (grads[deg],) = torch.autograd.grad(loss, dirs)
+        assert torch.isfinite(grads[deg]).all()
+    # linear in the angle: as much gradient at half a degree as at twenty
+    # (1 - cosine had 40 times less)
+    small, large = grads[0.5].norm(), grads[20.0].norm()
+    assert 0.8 < float(small / large) < 1.25
+
+
+def test_off_centre_crop_moves_the_principal_point_with_the_pixels():
+    import numpy as np
+
+    from streamvggt.datasets.base.base_multiview_dataset import BaseMultiViewDataset
+
+    W, H, res = 320, 240, (64, 48)
+    K = np.array([[250.0, 0, 160.0], [0, 260.0, 120.0], [0, 0, 1]], np.float32)
+    image = np.zeros((H, W, 3), np.uint8)
+    # each pixel carries its own ray slope x/z: what the output's intrinsics
+    # must reproduce at the pixel's new position
+    slope = ((np.arange(W, dtype=np.float32) - K[0, 2]) / K[0, 0])[None].repeat(H, 0)
+
+    ds = object.__new__(BaseMultiViewDataset)
+    ds.aug_crop, ds.seq_aug_crop = 0, False
+    centres = {}
+    for shift in ((0.0, 0.0), (0.2, -0.1)):
+        ds.principal_shift = np.array(shift)
+        img, out, K2 = ds._crop_resize_if_necessary(image, slope.copy(), K.copy(), res)
+        assert img.size == res and out.shape == (res[1], res[0])
+        centres[shift] = K2[:2, 2]
+        u = np.arange(res[0], dtype=np.float32)
+        want = (u - K2[0, 2]) / K2[0, 0]
+        # nearest-neighbour resampling: within a pixel and a half
+        assert np.abs(out[res[1] // 2] - want).max() < 1.5 / K2[0, 0]
+    assert np.abs(centres[(0.0, 0.0)] - np.array(res) / 2).max() <= 1.0
+    moved = centres[(0.0, 0.0)] - centres[(0.2, -0.1)]
+    assert np.abs(moved - np.round(np.array([0.2, -0.1]) * res)).max() <= 1.0

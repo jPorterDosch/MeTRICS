@@ -548,7 +548,8 @@ class RayHeadCfg:
     inference, the depth output is unchanged."""
 
     enabled: bool = False
-    # weight of the (1 - cosine) loss against the intrinsics' directions
+    # weight of the angle (radians) to the intrinsics' directions
+    # (rays.ray_direction_loss)
     weight: float = 0.1
 
     def validate(self) -> None:

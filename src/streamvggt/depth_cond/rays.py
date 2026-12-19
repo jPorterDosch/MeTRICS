@@ -39,14 +39,22 @@ def ray_directions(K: torch.Tensor, hw: tuple[int, int], patch: int) -> torch.Te
 def ray_direction_loss(
     preds: list[dict], views: list[dict], patch: int
 ) -> torch.Tensor:
-    """Mean (1 - cosine) between each frame's predicted directions
-    (pred["ray_dirs"], [B, P, 3]) and the ones its intrinsics give."""
+    """Mean angle, in radians, between each frame's predicted directions
+    (pred["ray_dirs"], [B, P, 3]) and the ones its intrinsics give.
+
+    The angle itself, not 1 - cosine: that is theta^2 / 2 for a small error,
+    so its gradient vanishes as the rays get roughly right (6e-4 at 2 degrees,
+    against 0.035 rad here) and the backbone stops hearing about the camera.
+    atan2(|d x t|, d . t) and not acos(d . t), whose gradient is infinite at a
+    perfect prediction; the clamp keeps the norm's gradient finite there."""
     total = 0.0
     for pred, view in zip(preds, views, strict=True):
         dirs = pred["ray_dirs"]
         hw = tuple(int(x) for x in view["img"].shape[-2:])
         target = ray_directions(view["camera_intrinsics"].to(dirs.device), hw, patch)
-        total = total + (1.0 - (dirs.float() * target).sum(-1)).mean()
+        dirs = dirs.float()
+        sin = torch.linalg.cross(dirs, target).pow(2).sum(-1).clamp_min(1e-16).sqrt()
+        total = total + torch.atan2(sin, (dirs * target).sum(-1)).mean()
     return total / len(preds)
 
 

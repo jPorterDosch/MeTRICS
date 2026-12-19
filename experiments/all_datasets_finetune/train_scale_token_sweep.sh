@@ -38,6 +38,7 @@
 #    5   as arm 2, readout target P90_LOG (running 90th percentile)
 #    6   as arm 0, mixed dropout kinds
 #    7   as arm 2, mixed dropout kinds
+#    8   as arm 2, with the ray direction head (--ray-head.enabled)
 #
 # Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
 # the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
@@ -82,6 +83,20 @@
 # frames per step, the same number of steps and the same warmup. What still
 # differs besides the clip length: the scenes long enough to give a clip
 # (ScanNet++ above), and the gradient across chunk boundaries.
+#
+# Arm 8 adds the ray head (depth_cond.rays: every patch's ray direction in
+# the frame's own camera, from the intrinsics alone, as an auxiliary loss) to
+# arm 2, its control. RAY_WEIGHT=<w> sets --ray-head.weight (unset: the
+# config's default). The loss is the angle in radians, so w x 0.035 is the
+# term at a 2 degree error: choose w against the depth loss of arm 2.
+#
+# OFFCENTRE=<fraction> (unset: 0) is --train-dataset.aug-offcentre for any
+# arm: each clip's crop is shifted off the principal point by up to that
+# fraction of the image size, the intrinsics with it. Without it every
+# training view's principal point is the image centre and the ray head is
+# only ever shown the focal length. It changes the depth training data too
+# (and narrows the field of view by up to 1 + 2 x fraction), so an arm with
+# it needs its control with it: arms 2 and 8 at the same OFFCENTRE.
 #
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
 #   ACCUM=8 HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
@@ -182,7 +197,7 @@ HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
 
 ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
            token_rec_fact_frame_median token_rec_fact_p90
-           window_ctrl_mixed token_rec_fact_mixed)
+           window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray)
 COMMON="--depth-cond.encoder PREFILL_CONV --train.window 8 --train-dataset.num-views 16 --train.depth-dropout-p 0.5 --train.depth-dropout-last-start 7"
 FACT="--scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
 MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-weights 1 1 1 1"
@@ -195,6 +210,7 @@ ARM_FLAGS=(
     "$COMMON $FACT --scale-token.target P90_LOG"
     "$COMMON $MIXED --scale-token.no-enabled"
     "$COMMON $MIXED $FACT"
+    "$COMMON $FACT --ray-head.enabled"
 )
 
 REPO=${REPO:-/nfs/home/jdosch1/brown-visual-computing/MeTRICS}  # a worktree before merge
@@ -225,6 +241,8 @@ if [ "$CLIP" != 16 ]; then
     LONG+=(--train-dataset.num-views "$CLIP"
            --train.depth-dropout-last-start $((CLIP / 2 - 1)))
 fi
+[ -z "${OFFCENTRE:-}" ] || LONG+=(--train-dataset.aug-offcentre "$OFFCENTRE")
+[ -z "${RAY_WEIGHT:-}" ] || LONG+=(--ray-head.weight "$RAY_WEIGHT")
 # chunks only when there is more than one (a 17-frame clip would leave a
 # one-frame chunk, which finetune_depth refuses)
 [ "$CLIP" -le 16 ] || LONG+=(--train.bptt-chunk 16)
