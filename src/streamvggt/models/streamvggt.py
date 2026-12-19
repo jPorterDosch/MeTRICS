@@ -2,6 +2,7 @@ import time
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from huggingface_hub import PyTorchModelHubMixin  # used for model hub
 
 from streamvggt.models.aggregator import Aggregator
@@ -35,6 +36,25 @@ class ScaleReadoutHead(nn.Module):
         return self.net(token.float()).squeeze(-1)
 
 
+class RayDirectionHead(nn.Module):
+    """[..., P, 2C] last-layer patch tokens -> [..., P, 3] unit ray direction
+    of every patch, in the frame's own camera coordinates (depth_cond.rays).
+    The last layer is zero-init with a +z bias: every ray starts pointing
+    straight ahead, a valid direction for the cosine loss."""
+
+    def __init__(self, dim_in: int, hidden: int = 256):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.LayerNorm(dim_in), nn.Linear(dim_in, hidden), nn.GELU(), nn.Linear(hidden, 3)
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        with torch.no_grad():
+            self.net[-1].bias.copy_(torch.tensor([0.0, 0.0, 1.0]))
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        return F.normalize(self.net(tokens.float()), dim=-1)
+
+
 class StreamVGGT(nn.Module, PyTorchModelHubMixin):
     def __init__(
         self,
@@ -45,10 +65,12 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         scale_recurrent=False,
         scale_readout=False,
         scale_factorised=False,
+        ray_head=False,
     ):
         """scale_*: the optional scale token (depth_cond ScaleTokenCfg). Off:
         the pretrained architecture. scale_readout builds the log-scale MLP
-        on the token; scale_factorised multiplies the depth by exp(readout)."""
+        on the token; scale_factorised multiplies the depth by exp(readout).
+        ray_head: the per-patch ray direction head (depth_cond RayHeadCfg)."""
         super().__init__()
         if scale_factorised and not scale_readout:
             raise ValueError("scale_factorised needs scale_readout")
@@ -68,6 +90,16 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         self.track_head = TrackHead(dim_in=2 * embed_dim, patch_size=patch_size)
         self.scale_head = ScaleReadoutHead(2 * embed_dim) if scale_readout else None
         self.scale_factorised = scale_factorised
+        self.ray_head = RayDirectionHead(2 * embed_dim) if ray_head else None
+
+    def ray_dirs(self, aggregated_tokens_list, patch_start_idx) -> Optional[torch.Tensor]:
+        """[B, S, P, 3] unit ray directions from the last layer's patch tokens,
+        or None without the head (getattr: a model assembled without __init__,
+        as the test doubles are, has no such attribute)."""
+        head = getattr(self, "ray_head", None)
+        if head is None:
+            return None
+        return head(aggregated_tokens_list[-1][:, :, patch_start_idx:])
 
     def scale_log(self, aggregated_tokens_list) -> Optional[torch.Tensor]:
         """[B, S] log-scale readout of the last layer's scale token, or None
@@ -138,6 +170,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
 
         with torch.cuda.amp.autocast(enabled=False):
             scale_log = self.scale_log(aggregated_tokens_list)  # [B, S] or None
+            ray_dirs = self.ray_dirs(aggregated_tokens_list, patch_start_idx)
             if self.camera_head is not None:
                 pose_enc_list = self.camera_head(aggregated_tokens_list)
                 predictions["pose_enc"] = pose_enc_list[-1]  # pose encoding of the last iteration
@@ -187,6 +220,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                     if 'track' in predictions else {}),
                     **({'scale_log': scale_log[:, s]}  # [B]
                     if scale_log is not None else {}),
+                    **({'ray_dirs': ray_dirs[:, s]}  # [B, P, 3]
+                    if ray_dirs is not None else {}),
                 }
                 ress.append(res)
             return StreamVGGTOutput(ress=ress, views=views)  # [S] [B, C, H, W]
@@ -291,6 +326,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                     camera_pose = pose_enc[:, 0, :]
 
                 scale_log = self.scale_log(aggregated_tokens)
+                ray_dirs = self.ray_dirs(aggregated_tokens, patch_start_idx)
                 if self.depth_head is not None:
                     depth, depth_conf = self.depth_head(
                         aggregated_tokens, images=images, patch_start_idx=patch_start_idx,
@@ -332,6 +368,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                 if query_points is not None and not depth_only else {}),
                 **({'scale_log': scale_log[:, 0]}  # [B]
                 if scale_log is not None else {}),
+                **({'ray_dirs': ray_dirs[:, 0]}  # [B, P, 3]
+                if ray_dirs is not None else {}),
             })
             processed_frames.append(frame)
             if cuda_timing:

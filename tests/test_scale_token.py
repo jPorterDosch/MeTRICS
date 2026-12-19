@@ -22,6 +22,7 @@ from streamvggt.depth_cond.config import (
     InjectionType,
     LoRACfg,
     MetricCfg,
+    RayHeadCfg,
     ScaleReadout,
     ScaleTarget,
     ScaleTokenCfg,
@@ -36,7 +37,11 @@ from streamvggt.depth_cond.scale_token import (
 from streamvggt.heads.camera_head import CameraHead
 from streamvggt.heads.dpt_head import DPTHead
 from streamvggt.models.aggregator import Aggregator
-from streamvggt.models.streamvggt import ScaleReadoutHead, StreamVGGT
+from streamvggt.models.streamvggt import (
+    RayDirectionHead,
+    ScaleReadoutHead,
+    StreamVGGT,
+)
 
 H, W, DIM = 42, 56, 32
 
@@ -228,7 +233,7 @@ def test_checkpointed_one_frame_path_gives_the_same_gradients():
 # ---------------------------------------------------------------------------
 # MetricStreamVGGT: config, pretrained loading, freezing, windowed forward
 # ---------------------------------------------------------------------------
-def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None):
+def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None, ray=None):
     def factory(
         img_size,
         patch_size,
@@ -237,8 +242,11 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None):
         scale_recurrent,
         scale_readout,
         scale_factorised,
+        ray_head=False,
     ):
-        return tiny(scale_token, scale_recurrent, scale_readout, scale_factorised)
+        m = tiny(scale_token, scale_recurrent, scale_readout, scale_factorised)
+        m.ray_head = RayDirectionHead(2 * DIM, hidden=8) if ray_head else None
+        return m
 
     monkeypatch.setattr(model_module, "StreamVGGT", factory)
     cfg = MetricCfg(
@@ -248,6 +256,7 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None):
         lora=LoRACfg(enabled=False),
         train=TrainCondCfg(window=window, grad_checkpoint=False),
         scale_token=scale,
+        ray_head=ray or RayHeadCfg(),
     )
     return MetricStreamVGGT(cfg, img_size=W, patch_size=14, embed_dim=DIM)
 

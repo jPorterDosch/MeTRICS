@@ -485,12 +485,35 @@ class ScaleTokenCfg:
 
 
 @dataclass
+class RayHeadCfg:
+    """A head that predicts every patch's unit ray direction in the frame's
+    own camera coordinates (depth_cond.rays): the field of view as an output,
+    supervised from the intrinsics alone. Auxiliary: nothing reads it at
+    inference, the depth output is unchanged."""
+
+    enabled: bool = False
+    # weight of the (1 - cosine) loss against the intrinsics' directions
+    weight: float = 0.1
+
+    def validate(self) -> None:
+        if not math.isfinite(self.weight) or self.weight < 0:
+            raise ValueError(
+                f"ray_head.weight must be finite and non-negative, got {self.weight}"
+            )
+        if self.enabled and self.weight == 0:
+            raise ValueError(
+                "ray_head.enabled with weight 0 trains a head nothing reads"
+            )
+
+
+@dataclass
 class MetricCfg:
     depth_cond: DepthCondCfg = field(default_factory=DepthCondCfg)
     lora: LoRACfg = field(default_factory=LoRACfg)
     encoder_cache: EncoderCacheCfg = field(default_factory=EncoderCacheCfg)
     train: TrainCondCfg = field(default_factory=TrainCondCfg)
     scale_token: ScaleTokenCfg = field(default_factory=ScaleTokenCfg)
+    ray_head: RayHeadCfg = field(default_factory=RayHeadCfg)
 
     def validate(self) -> "MetricCfg":
         self.depth_cond.validate()
@@ -498,6 +521,7 @@ class MetricCfg:
         self.encoder_cache.validate()
         self.train.validate()
         self.scale_token.validate()
+        self.ray_head.validate()
         if (
             self.scale_token.enabled
             and self.scale_token.recurrent

@@ -42,6 +42,7 @@ class MetricStreamVGGT(nn.Module):
             scale_recurrent=st.enabled and st.recurrent,
             scale_readout=st.enabled and st.readout is not ScaleReadout.NONE,
             scale_factorised=st.enabled and st.readout is ScaleReadout.FACTORISED,
+            ray_head=cfg.ray_head.enabled,
         )
 
         self.conditioner = None
@@ -126,19 +127,24 @@ class MetricStreamVGGT(nn.Module):
             and not any(k.startswith("aggregator.") for k in sd)
         ):
             sd = sd["model"]
-        if not self.cfg.scale_token.enabled:
+        # the pretrained checkpoint has none of the modules added here; nothing
+        # else may be missing or left over
+        new = ()
+        if self.cfg.scale_token.enabled:
+            new += ("aggregator.scale_token", "aggregator.scale_carry.", "scale_head.")
+        if self.cfg.ray_head.enabled:
+            new += ("ray_head.",)
+        if not new:
             result = self.model.load_state_dict(sd, strict=True)
         else:
-            # the pretrained checkpoint has no scale-token modules; nothing
-            # else may be missing or left over
             result = self.model.load_state_dict(sd, strict=False)
-            new = ("aggregator.scale_token", "aggregator.scale_carry.", "scale_head.")
             missing = [k for k in result.missing_keys if not k.startswith(new)]
             if missing or result.unexpected_keys:
                 raise RuntimeError(
                     f"pretrained checkpoint mismatch: missing {missing}, "
                     f"unexpected {result.unexpected_keys}"
                 )
+        if self.cfg.scale_token.enabled:
             with torch.no_grad():
                 # start the scale token as a copy of a pretrained register
                 # token, a special token the backbone already attends to
@@ -179,7 +185,8 @@ class MetricStreamVGGT(nn.Module):
             for p in self.conditioner.frozen_parameters():
                 p.requires_grad = False
         agg = self.model.aggregator
-        for module in (agg.scale_carry, self.model.scale_head):
+        ray_head = getattr(self.model, "ray_head", None)
+        for module in (agg.scale_carry, self.model.scale_head, ray_head):
             if module is not None:
                 for p in module.parameters():
                     p.requires_grad = True
