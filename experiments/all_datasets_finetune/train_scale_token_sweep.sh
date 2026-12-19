@@ -70,13 +70,21 @@
 # Little is lost: its runs are short (6,010 16-frame clips in 186 scenes,
 # about 32 start frames a scene). So CLIP > 32 implies HIGHRES=0; the 16-frame
 # controls of a long-clip arm set it
-# too, so that the two differ in the clip length alone. The other four
+# too, so that the two train on the same datasets. The other four
 # datasets keep their epoch sizes. Scenes with a clip of 128 frames at stride
 # 1 (2026-12-18, jobs 6802086-89, eval_jd/clip_length_2026-12-18): ScanNet
 # 1199, ARKitScenes low-res 4135, TartanAir 369, ScanNet++ 143 (228 at 16).
 #
+# ACCUM=<clips> (default 1) is --accum-iter: the gradient of that many clips
+# per optimizer step. A long-clip arm takes one step per CLIP frames, so at the
+# same epochs it takes 16/CLIP as many steps as a 16-frame arm, at the same
+# learning rate. Its 16-frame controls therefore set ACCUM=CLIP/16: the same
+# frames per step, the same number of steps and the same warmup. What still
+# differs besides the clip length: the scenes long enough to give a clip
+# (ScanNet++ above), and the gradient across chunk boundaries.
+#
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
-#   HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
+#   ACCUM=8 HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
 #
 # Every arm: the conv-stem encoder (PREFILL_CONV, the encoder sweep's best,
 # 960e8e2d2bc2b5cc, no edge loss), token injection, LoRA, tube-mask sparsity,
@@ -167,6 +175,7 @@
 set -euo pipefail
 
 CLIP=${CLIP:-16}
+ACCUM=${ACCUM:-1}
 HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
 [ "$CLIP" -le 32 ] || [ "$HIGHRES" = 0 ] \
     || { echo "[fatal] ARKitScenes high-res has no clips of $CLIP frames (HIGHRES=0)"; exit 1; }
@@ -307,7 +316,7 @@ for i in "${ARMS[@]}"; do
         --val-dataset.highres-root None "$ARKIT_OUT/processed_arkitscenes_highres" None None \
         --val-dataset.scannet-official-split val \
         --batch-size 1 \
-        --accum-iter 1 \
+        --accum-iter "$ACCUM" \
         --epochs 10 \
         --lr 1e-5 \
         --min-lr 1e-7 \

@@ -1008,7 +1008,10 @@ def train_loop(
                     loss * share,
                     optimizer,
                     parameters=model.parameters(),
-                    update_grad=start + chunk >= S,
+                    # with --accum-iter the optimizer steps on the last clip
+                    # of the group only; clip the gradient there too, once, on
+                    # the whole accumulated gradient
+                    update_grad=start + chunk >= S and accelerator.sync_gradients,
                     clip_grad=1.0,
                 )
                 del loss, result
