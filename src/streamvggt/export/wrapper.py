@@ -307,6 +307,13 @@ class StreamingDepthExport(nn.Module):
         # StreamVGGT.inference / eval.streaming_window.stream_depth
         self.scale_head = inner.scale_head
         self.scale_factorised = inner.scale_factorised
+        if getattr(inner, "scale_normalised", False) or getattr(
+            inner, "scale_carry_readout", False
+        ):
+            raise NotImplementedError(
+                "export of a normalised or readout-carry scale token "
+                "(scale_token.normalise / carry=readout) is not written"
+            )
         self.has_scale_state = inner.aggregator.scale_carry is not None
         self.window = int(window)
         if self.window < 1:

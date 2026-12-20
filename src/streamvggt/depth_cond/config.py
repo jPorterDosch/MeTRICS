@@ -113,8 +113,16 @@ class LoRATarget(str, enum.Enum):
 
 
 class ScaleTarget(str, enum.Enum):
-    """What the readout is supervised towards (scale_token.running_log_scale),
-    a causal statistic of the GT depth over frames 0..t."""
+    """What the readout is supervised towards: a causal statistic of the GT
+    depth over frames 0..t (scale_token.running_log_scale), or ORACLE."""
+
+    # the scale the frame's own normalised shape needs: the mean over the
+    # GT-valid pixels of log(GT / shape), detached (scale_token.scale_by_oracle).
+    # Not a property of the scene but of the prediction, so readout == target
+    # means the output has the right scale. Needs scale_token.normalise.
+    # The depth losses then see the shape at this scale, not at the readout's:
+    # they train the shape alone, the readout loss the scale alone.
+    ORACLE = "oracle"
 
     # log of the mean valid depth: the 2026-11 sweep's target. Far pixels
     # dominate a mean, and the drift metric is a MEDIAN log ratio, so the two
@@ -141,6 +149,14 @@ class DepthDropout(str, enum.Enum):
     LATE = "late"  # nothing, then fed from a random frame on
     GAP = "gap"  # fed, nothing for at least half the clip, fed again
     PERIODIC = "periodic"  # one or two fed frames every few, from a random offset
+
+
+class ScaleCarry(str, enum.Enum):
+    """What a recurrent scale token hands to the next frame."""
+
+    TOKEN = "token"  # its whole last-layer output, 2C numbers: a free state
+    # only its readout, one log scale: a bottleneck, the state is the estimate
+    READOUT = "readout"
 
 
 class ScaleReadout(str, enum.Enum):
@@ -518,10 +534,17 @@ class ScaleTokenCfg:
     # (scale_token.scale_readout_loss)
     readout_weight: float = 0.1
     target: ScaleTarget = ScaleTarget.MEDIAN_LOG
+    # a factorised readout multiplies the depth head's map divided by its
+    # geometric mean (mean log 0 over the frame) instead of the map as it is:
+    # the readout is then the output's scale by construction, not only as far
+    # as the readout loss pins it
+    normalise: bool = False
+    carry: ScaleCarry = ScaleCarry.TOKEN
 
     def validate(self) -> None:
         self.readout = ScaleReadout(self.readout)
         self.target = ScaleTarget(self.target)
+        self.carry = ScaleCarry(self.carry)
         if not math.isfinite(self.readout_weight) or self.readout_weight < 0:
             raise ValueError(
                 "scale_token.readout_weight must be finite and non-negative, got "
@@ -537,6 +560,24 @@ class ScaleTokenCfg:
         if self.readout is ScaleReadout.NONE and self.readout_weight > 0:
             raise ValueError(
                 "scale_token.readout_weight > 0 needs a readout (aux or factorised)"
+            )
+        if self.normalise and self.readout is not ScaleReadout.FACTORISED:
+            raise ValueError("scale_token.normalise needs readout=factorised")
+        if self.target is ScaleTarget.ORACLE and not self.normalise:
+            raise ValueError(
+                "scale_token.target=oracle needs scale_token.normalise: without "
+                "it the depth head's map can carry the scale and the target is 0"
+            )
+        if self.target is ScaleTarget.ORACLE and self.readout_weight == 0:
+            raise ValueError(
+                "scale_token.target=oracle with readout_weight 0: the depth "
+                "losses do not reach the readout, nothing would train it"
+            )
+        if self.carry is ScaleCarry.READOUT and not (
+            self.recurrent and self.readout is not ScaleReadout.NONE
+        ):
+            raise ValueError(
+                "scale_token.carry=readout needs a recurrent token with a readout"
             )
 
 

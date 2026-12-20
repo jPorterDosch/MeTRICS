@@ -39,6 +39,12 @@
 #    6   as arm 0, mixed dropout kinds
 #    7   as arm 2, mixed dropout kinds
 #    8   as arm 2, with the ray direction head (--ray-head.enabled)
+#    9   scale belief, matched baseline: as arm 2, the depth head's map
+#        normalised to mean log 0 (--scale-token.normalise), the readout
+#        trained towards the oracle (the scale that shape needs on the GT),
+#        the depth losses on the shape at the oracle's scale
+#   10   as arm 9, the token carrying only its readout to the next frame
+#        (--scale-token.carry READOUT): the scalar bottleneck
 #
 # Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
 # the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
@@ -197,10 +203,15 @@ HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
 
 ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
            token_rec_fact_frame_median token_rec_fact_p90
-           window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray)
+           window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray
+           token_rec_oracle scalar_rec_oracle)
 COMMON="--depth-cond.encoder PREFILL_CONV --train.window 8 --train-dataset.num-views 16 --train.depth-dropout-p 0.5 --train.depth-dropout-last-start 7"
 FACT="--scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
 MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-weights 1 1 1 1"
+# the scale-belief ladder: the depth head's map normalised to mean log 0, the
+# readout trained towards the scale that shape needs (the oracle), the depth
+# losses on the shape at that scale. READOUT_WEIGHT overrides the 0.1 default.
+ORACLE="$FACT --scale-token.normalise --scale-token.target ORACLE"
 ARM_FLAGS=(
     "$COMMON --scale-token.no-enabled"
     "$COMMON --scale-token.enabled --scale-token.recurrent --scale-token.readout AUX"
@@ -211,6 +222,8 @@ ARM_FLAGS=(
     "$COMMON $MIXED --scale-token.no-enabled"
     "$COMMON $MIXED $FACT"
     "$COMMON $FACT --ray-head.enabled"
+    "$COMMON $ORACLE"
+    "$COMMON $ORACLE --scale-token.carry READOUT"
 )
 
 REPO=${REPO:-/nfs/home/jdosch1/brown-visual-computing/MeTRICS}  # a worktree before merge
@@ -243,6 +256,7 @@ if [ "$CLIP" != 16 ]; then
 fi
 [ -z "${OFFCENTRE:-}" ] || LONG+=(--train-dataset.aug-offcentre "$OFFCENTRE")
 [ -z "${RAY_WEIGHT:-}" ] || LONG+=(--ray-head.weight "$RAY_WEIGHT")
+[ -z "${READOUT_WEIGHT:-}" ] || LONG+=(--scale-token.readout-weight "$READOUT_WEIGHT")
 # chunks only when there is more than one (a 17-frame clip would leave a
 # one-frame chunk, which finetune_depth refuses)
 [ "$CLIP" -le 16 ] || LONG+=(--train.bptt-chunk 16)

@@ -51,6 +51,7 @@ from streamvggt.depth_cond import (
     MetricCfg,
     MetricStreamVGGT,
     ScaleReadout,
+    ScaleTarget,
     RayHeadCfg,
     ScaleTokenCfg,
     TrainCondCfg,
@@ -991,6 +992,15 @@ def train_loop(
                     )
                     loss = loss + st.readout_weight * readout
                     details["scale_readout"] = readout.detach()
+                    if st.target is ScaleTarget.ORACLE:
+                        # to watch for a collapse: the depth losses no longer
+                        # see the readout, so its error (scale_readout) and
+                        # where it and its target sit are the only signs
+                        s = torch.stack([p["scale_log"] for p in result["pred"]])
+                        t = torch.stack([p["scale_target"] for p in result["pred"]])
+                        details["scale_log_mean"] = s.detach().float().mean()
+                        if torch.isfinite(t).any():
+                            details["scale_target_mean"] = t[torch.isfinite(t)].mean()
                 if mcfg.ray_head.enabled:
                     rays = ray_direction_loss(
                         result["pred"], result["views"], unwrapped_model.patch_size

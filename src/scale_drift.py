@@ -901,16 +901,19 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
     the readout's own training target on the full GT (scale_token.target of
     the curve's run, the running median log depth for a curve without a
     token; depth_cond.scale_token.running_log_scale), whatever depth the
-    curve was fed."""
+    curve was fed. A curve trained towards ScaleTarget.ORACLE has its own
+    prediction's oracle there (scale_measurements' oracle_log, the scale its
+    shape needs on the scored pixels)."""
     rows = []
     for n, seq in enumerate(seqs):
         gt, views, scored, _, box = _clip(seq, spec, bench, device)
         scenes = {}  # readout target -> [S], on the views before any dropout
         for curve in curves:
             target = readout_target(models[curve.label][0])
-            if target not in scenes:
+            oracle = target is ScaleTarget.ORACLE
+            if not oracle and target not in scenes:
                 scenes[target] = running_log_scale(views, target)[0].cpu().numpy()
-            scene = scenes[target]
+            scene = np.full(len(gt), np.nan) if oracle else scenes[target]
             held = {}
             measured = {name: np.full(len(gt), np.nan) for name in MEASUREMENTS}
             # shallow per-view copies: withhold_depth replaces tensors, never
@@ -933,6 +936,8 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                 pred = curve_depth(curve, model, curve_views, args.window, amp, held)
                 pred_gt = model_to_gt(pred, gt.shape[1:], box)
                 measured = scale_measurements(pred, pred_gt, gt, scored, curve_views)
+                if oracle:
+                    scene = measured["oracle_log"]
             # what each frame was really given, after the schedule: the share
             # of its pixels fed (a scheduled frame whose draw fell on GT holes
             # has none) and the share of those a --noise changed

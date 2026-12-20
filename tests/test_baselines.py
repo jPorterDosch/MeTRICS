@@ -1189,8 +1189,8 @@ class BenchmarkSettingsTest(unittest.TestCase):
             BE.BenchmarkCfg(patch_size=0).validate()
 
 
-class MetricHoldsOutFedPixelsTest(unittest.TestCase):
-    def test_metric_holds_out_fed_pixels_published_does_not(self):
+class MetricScoresFedPixelsTest(unittest.TestCase):
+    def test_metric_scores_every_valid_pixel_as_published_does(self):
         import bench_eval as BE
 
         gt = _gt(S=1, H=24, W=32)
@@ -1219,14 +1219,16 @@ class MetricHoldsOutFedPixelsTest(unittest.TestCase):
             0.5,
             0.5,
         )
-        self.assertAlmostEqual(
-            row["metric"]["abs_rel"], 0.5, places=5
-        )  # copied half not rewarded
+        # the fed half (copied, no error) counts with the other (50% off):
+        # every GT-valid pixel is scored, as depth completion is
+        self.assertAlmostEqual(row["metric"]["abs_rel"], 0.25, places=5)
         unmasked = P.metric_metrics(pred_d, gt, 10.0)
-        self.assertLess(unmasked.abs_rel, 0.3)
-        self.assertGreater(
-            row["published"]["delta1"], 0.0
-        )  # published still scores every valid pixel
+        self.assertAlmostEqual(row["metric"]["abs_rel"], unmasked.abs_rel, places=6)
+        # holding the fed pixels out stays possible for a caller that needs it
+        fed_gt = np.broadcast_to(fed, gt.shape)
+        held = P.metric_metrics(pred_d, gt, 10.0, held_out=fed_gt)
+        self.assertAlmostEqual(held.abs_rel, 0.5, places=5)
+        self.assertGreater(row["published"]["delta1"], 0.0)
 
 
 def _write_dpt(path: Path, depth: np.ndarray) -> None:

@@ -36,6 +36,45 @@ def _gt_depth(view: dict) -> tuple[torch.Tensor, torch.Tensor]:
     return depth, valid
 
 
+def oracle_log_scale(shape: torch.Tensor, view: dict) -> torch.Tensor:
+    """[B] the log scale a frame's `shape` ([B, H, W, 1] or [B, H, W]) needs:
+    the mean of log(GT / shape) over its GT-valid pixels, the s that leaves
+    exp(s) x shape with no mean log error. NaN for a frame with no valid GT.
+    No gradient: it is a target and a constant, never a way to move the shape."""
+    with torch.no_grad():
+        if shape.dim() == 4:
+            shape = shape[..., 0]
+        depth, valid = _gt_depth(view)
+        depth, valid = depth.to(shape.device), valid.to(shape.device)
+        ratio = torch.log(depth.float().clamp_min(1e-8)) - torch.log(
+            shape.float().clamp_min(1e-8)
+        )
+        count = valid.flatten(1).sum(1)
+        total = torch.where(valid, ratio, torch.zeros_like(ratio)).flatten(1).sum(1)
+        mean = total / count.clamp(min=1)
+        return torch.where(count > 0, mean, torch.full_like(mean, float("nan")))
+
+
+def scale_by_oracle(preds: list[dict], views: list[dict]) -> None:
+    """ScaleTarget.ORACLE, in training: every prediction's "depth" becomes its
+    shape at the oracle's scale, exp(sg(s*)) x shape, and "scale_target" its
+    s* ([B], NaN without valid GT; such a frame keeps the readout's scale,
+    detached, and has no pixel a depth loss could score). In place.
+
+    The depth losses that follow then train the shape alone -- a wrong
+    readout neither reaches them nor is reachable from them -- and the
+    readout loss (scale_readout_loss) the scale alone. The model's real
+    output, exp(readout) x shape, is what it returns in eval mode."""
+    for pred, view in zip(preds, views, strict=True):
+        shape = pred["depth_shape"]
+        target = oracle_log_scale(shape, view)
+        scale = torch.where(
+            torch.isfinite(target), target, pred["scale_log"].detach().float()
+        )
+        pred["scale_target"] = target
+        pred["depth"] = shape * torch.exp(scale)[:, None, None, None].to(shape.dtype)
+
+
 def running_log_scale(
     views: list[dict], target: ScaleTarget = ScaleTarget.MEDIAN_LOG
 ) -> torch.Tensor:
@@ -48,6 +87,11 @@ def running_log_scale(
     all valid pixels so far -- or, for FRAME_MEDIAN_LOG, of frame t alone --
     or the log of the mean depth."""
     target = ScaleTarget(target)
+    if target is ScaleTarget.ORACLE:
+        raise ValueError(
+            "the oracle target is a property of a prediction, not of the views "
+            "(oracle_log_scale)"
+        )
     if target in _QUANTILE:
         return _log_quantile(views, *_QUANTILE[target])
     total, count, out = 0.0, 0, []
@@ -110,7 +154,11 @@ def scale_readout_loss(
     targets depend on the frames before the chunk."""
     s = torch.stack([p["scale_log"] for p in preds], dim=1)  # [B, len(preds)]
     last = first_frame + len(preds)
-    target = running_log_scale(views[:last], target)[:, first_frame:]
+    if ScaleTarget(target) is ScaleTarget.ORACLE:
+        # each frame's own (scale_by_oracle wrote it); no earlier frame enters
+        target = torch.stack([p["scale_target"] for p in preds], dim=1)
+    else:
+        target = running_log_scale(views[:last], target)[:, first_frame:]
     target = target.to(device=s.device, dtype=s.dtype)
     keep = torch.isfinite(target)
     if not keep.any():

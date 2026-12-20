@@ -24,6 +24,7 @@ from streamvggt.depth_cond.config import (
     LoRACfg,
     MetricCfg,
     RayHeadCfg,
+    ScaleCarry,
     ScaleReadout,
     ScaleTarget,
     ScaleTokenCfg,
@@ -32,6 +33,7 @@ from streamvggt.depth_cond.config import (
 from streamvggt.depth_cond.model import MetricStreamVGGT
 from streamvggt.depth_cond.scale_token import (
     _fed_frames,
+    oracle_log_scale,
     running_log_scale,
     scale_readout_loss,
     withhold_depth,
@@ -51,7 +53,15 @@ from streamvggt.models.streamvggt import (
 H, W, DIM = 42, 56, 32
 
 
-def tiny(scale_token=False, recurrent=False, readout=False, factorised=False, seed=0):
+def tiny(
+    scale_token=False,
+    recurrent=False,
+    readout=False,
+    factorised=False,
+    seed=0,
+    normalised=False,
+    carry_readout=False,
+):
     """StreamVGGT's structure at toy width (24 blocks: the DPT heads read
     layers 4 / 11 / 17 / 23). Special tokens forced apart: at their 1e-6 init
     they are interchangeable and a mis-placed token would go unnoticed."""
@@ -68,6 +78,7 @@ def tiny(scale_token=False, recurrent=False, readout=False, factorised=False, se
         patch_embed="conv",
         scale_token=scale_token,
         scale_recurrent=recurrent,
+        scale_carry_dim=1 if carry_readout else None,
     )
     dpt = dict(features=16, out_channels=[16, 16, 16, 16], conf_activation="expp1")
     m.depth_head = DPTHead(dim_in=2 * DIM, output_dim=2, activation="exp", **dpt)
@@ -76,6 +87,8 @@ def tiny(scale_token=False, recurrent=False, readout=False, factorised=False, se
     m.track_head = None
     m.scale_head = ScaleReadoutHead(2 * DIM, hidden=8) if readout else None
     m.scale_factorised = factorised
+    m.scale_normalised = normalised
+    m.scale_carry_readout = carry_readout
     with torch.no_grad():
         agg = m.aggregator
         for p in (agg.camera_token, agg.register_token, agg.scale_token):
@@ -247,9 +260,18 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None, ray=None):
         scale_recurrent,
         scale_readout,
         scale_factorised,
+        scale_normalised=False,
+        scale_carry_readout=False,
         ray_head=False,
     ):
-        m = tiny(scale_token, scale_recurrent, scale_readout, scale_factorised)
+        m = tiny(
+            scale_token,
+            scale_recurrent,
+            scale_readout,
+            scale_factorised,
+            normalised=scale_normalised,
+            carry_readout=scale_carry_readout,
+        )
         m.ray_head = RayDirectionHead(2 * DIM, hidden=8) if ray_head else None
         return m
 
@@ -387,7 +409,10 @@ def test_chunked_forward_is_the_unbroken_stream_with_the_gradient_cut(monkeypatc
 def test_readout_loss_of_the_chunks_adds_up_to_the_clips():
     torch.manual_seed(0)
     views = [{"depthmap": torch.rand(2, 4, 4) * 5 + 0.5} for _ in range(6)]
-    preds = [{"scale_log": torch.randn(2)} for _ in range(6)]
+    preds = [
+        {"scale_log": torch.randn(2), "scale_target": torch.randn(2)}  # ORACLE's
+        for _ in range(6)
+    ]
     for target in ScaleTarget:
         whole = scale_readout_loss(preds, views, target)
         parts = [
@@ -654,3 +679,147 @@ def test_inference_window_reaches_the_streaming_loop(monkeypatch):
         cut = depth_of(m.inference(fs))
     assert torch.equal(full[:, :2], cut[:, :2])  # frame 1 still sees frame 0
     assert (full[:, 2] - cut[:, 2]).abs().max() > 0
+
+
+# --- scale belief, chunk 3: normalised shape, oracle target, readout carry ---
+ORACLE = dict(
+    enabled=True,
+    recurrent=True,
+    readout=ScaleReadout.FACTORISED,
+    normalise=True,
+    target=ScaleTarget.ORACLE,
+)
+
+
+def gt_frames(S=4, scale=3.0, seed=5):
+    """Fed frames with a GT depth, part of it invalid."""
+    fs = fed_frames(S)
+    g = torch.Generator().manual_seed(seed)
+    for f in fs:
+        f["depthmap"] = scale * (0.5 + torch.rand(1, H, W, generator=g))
+        f["valid_mask"] = torch.rand(1, H, W, generator=g) > 0.3
+    return fs
+
+
+def test_normalised_shape_has_zero_mean_log_and_the_readout_is_the_scale():
+    m = tiny(scale_token=True, readout=True, factorised=True, normalised=True)
+    m.scale_head.net[-1].bias.data.fill_(math.log(2.5))
+    out = m(frames(S=3))
+    shape = torch.stack([r["depth_shape"] for r in out.ress], 1)
+    assert torch.allclose(shape.log().mean((2, 3, 4)), torch.zeros(1, 3), atol=1e-5)
+    # the output's mean log depth IS the readout, whatever the head's map
+    assert torch.allclose(
+        depth_of(out).log().mean((2, 3, 4)),
+        torch.full((1, 3), math.log(2.5)),
+        atol=1e-5,
+    )
+    plain = tiny(scale_token=True, readout=True, factorised=True)
+    plain.load_state_dict(m.state_dict())
+    ref = depth_of(plain(frames(S=3)))  # exp(readout) x the head's map as it is
+    ratio = depth_of(out) / ref  # one factor per frame: only the scale differs
+    assert torch.allclose(
+        ratio, ratio.mean((2, 3, 4), keepdim=True).expand_as(ratio), rtol=1e-4
+    )
+
+
+def test_oracle_log_scale_is_the_scale_the_shape_needs():
+    g = torch.Generator().manual_seed(0)
+    shape = torch.exp(0.3 * torch.randn(2, H, W, 1, generator=g))
+    view = {
+        "depthmap": 4.0 * shape[..., 0].clone(),
+        "valid_mask": torch.rand(2, H, W, generator=g) > 0.5,
+    }
+    view["valid_mask"][1] = False  # a frame with no GT
+    view["depthmap"][0][~view["valid_mask"][0]] = 77.0  # invalid pixels are not read
+    s = oracle_log_scale(shape.requires_grad_(), view)
+    assert not s.requires_grad
+    assert abs(float(s[0]) - math.log(4.0)) < 1e-5 and torch.isnan(s[1])
+
+
+def test_oracle_training_output_is_the_shape_at_the_oracle_scale(monkeypatch):
+    m = metric_model(monkeypatch, ScaleTokenCfg(**ORACLE), window=2)
+    fs = gt_frames()
+    m.eval()
+    with torch.no_grad():
+        real = m(fs)
+    assert "scale_target" not in real.ress[0]
+    for r in real.ress:  # eval: the model's own output, exp(readout) x shape
+        assert torch.allclose(
+            r["depth"], r["depth_shape"] * torch.exp(r["scale_log"]), rtol=1e-5
+        )
+    m.train()
+    out = m(fs)
+    for r, f in zip(out.ress, fs, strict=True):
+        valid = f["valid_mask"]
+        err = (f["depthmap"].log() - r["depth"][..., 0].log())[valid]
+        assert abs(float(err.mean())) < 1e-4  # no mean log error left on the GT
+        assert torch.allclose(
+            r["depth"], r["depth_shape"] * torch.exp(r["scale_target"]), rtol=1e-5
+        )
+
+
+def test_oracle_losses_split_the_gradient_between_shape_and_scale(monkeypatch):
+    m = metric_model(monkeypatch, ScaleTokenCfg(**ORACLE), window=2).train()
+    fs = gt_frames()
+    out = m(fs)
+    head = m.model.scale_head.net[-1]
+    # a depth loss on the training output cannot reach the readout ...
+    depth_loss = sum(
+        (r["depth"][..., 0] - f["depthmap"]).abs()[f["valid_mask"]].mean()
+        for r, f in zip(out.ress, fs, strict=True)
+    )
+    (g_bias,) = torch.autograd.grad(
+        depth_loss, head.bias, retain_graph=True, allow_unused=True
+    )
+    assert g_bias is None or float(g_bias.abs().sum()) == 0.0
+    # ... and the readout loss cannot reach the depth head through the target
+    readout = scale_readout_loss(out.ress, fs, ScaleTarget.ORACLE)
+    target = torch.stack([r["scale_target"] for r in out.ress], 1)
+    s = torch.stack([r["scale_log"] for r in out.ress], 1)
+    assert torch.allclose(readout, (s - target).abs().mean())
+    (g_bias,) = torch.autograd.grad(readout, head.bias, retain_graph=True)
+    assert float(g_bias.abs().sum()) > 0
+    assert not target.requires_grad
+
+
+def test_oracle_target_needs_the_normalised_shape():
+    with pytest.raises(ValueError, match="normalise"):
+        ScaleTokenCfg(
+            enabled=True, readout=ScaleReadout.FACTORISED, target=ScaleTarget.ORACLE
+        ).validate()
+    with pytest.raises(ValueError, match="factorised"):
+        ScaleTokenCfg(enabled=True, normalise=True).validate()
+    with pytest.raises(ValueError, match="carry"):
+        ScaleTokenCfg(
+            enabled=True, recurrent=False, carry=ScaleCarry.READOUT
+        ).validate()
+    with pytest.raises(ValueError, match="property of a prediction"):
+        running_log_scale(gt_frames(2), ScaleTarget.ORACLE)
+
+
+def test_readout_carry_hands_on_one_number(monkeypatch):
+    m = metric_model(
+        monkeypatch, ScaleTokenCfg(**ORACLE, carry=ScaleCarry.READOUT), window=2
+    ).eval()
+    agg = m.model.aggregator
+    assert agg.scale_carry.embed.in_features == 1
+    fs = gt_frames(S=5)
+    with torch.no_grad():
+        m.model.scale_head.net[-1].bias.fill_(0.7)
+        base = depth_of(m(fs))  # zero-init projection: the carry is a no-op
+        agg.scale_carry.proj.weight.normal_(std=0.5)
+        moved = depth_of(m(fs))
+        # the streaming loop of the evaluation carries the same state
+        held = {}
+        streamed = stream_depth(m, fs, 2, amp=False, scale_out=held)
+    # frame 0 has nothing carried into it; every later frame does
+    assert torch.equal(moved[:, 0], base[:, 0])
+    assert not torch.allclose(moved[:, 1:], base[:, 1:])
+    assert np.allclose(streamed, moved[0, ..., 0].numpy(), rtol=1e-4, atol=1e-5)
+    # the chunked training forward carries it across a chunk boundary too
+    with torch.no_grad():
+        carry, parts = StreamCarry(), []
+        for a in range(0, 4, 2):
+            parts.append(depth_of(m(fs[a : a + 2], carry=carry)))
+        assert carry.scale_prev.shape == (1, 1)
+        assert torch.allclose(torch.cat(parts, 1), moved[:, :4], rtol=1e-4, atol=1e-6)
