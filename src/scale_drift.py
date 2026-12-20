@@ -540,6 +540,55 @@ def frame_scales(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray) -> np.nda
     return out
 
 
+MEASUREMENTS = ("log_gm", "z_log", "z_var", "z_n", "oracle_log")
+
+
+def scale_measurements(
+    pred: np.ndarray,
+    pred_gt: np.ndarray,
+    gt: np.ndarray,
+    scored: np.ndarray,
+    views: list[dict],
+) -> dict[str, np.ndarray]:
+    """Per frame, [S] each, the prediction P read as exp(m) x shape with a
+    shape of zero mean log depth (nothing about P changes):
+
+      log_gm      m = mean log P over the frame (model grid)
+      z_log       the scale the frame's fed pixels ask of that shape: mean
+                  log(sensor / shape) over them (NaN: none fed)
+      z_var, z_n  the variance of those per-pixel log ratios and their count
+      oracle_log  s* = mean log(GT / shape) over the scored pixels: the best
+                  scale for this shape, what a filter's estimate is scored
+                  against (NaN: none scored). As shape = P / exp(m), this is
+                  mean log(GT / P) + m: the correction P still needs, on top
+                  of the scale m it already has
+
+    z_log and oracle_log are scales of the SHAPE, so both carry the + m; less
+    m, they are corrections of the prediction as it is (z_log - log_gm,
+    oracle_log - log_gm: what scale_filters_eval's residual mode filters).
+
+    `pred` on the model grid, `pred_gt` the same on the GT grid; `views` as
+    the curve was fed them (after its schedule and any --noise)."""
+    depth, mask = _sparse_arrays(views)
+    out = {name: np.full(len(gt), np.nan) for name in MEASUREMENTS}
+    for t in range(len(gt)):
+        ok = np.isfinite(pred[t]) & (pred[t] > 0)
+        if not ok.any():
+            continue
+        m = float(np.log(pred[t][ok]).mean())
+        out["log_gm"][t] = m
+        fed = mask[t] & (depth[t] > 0) & ok
+        out["z_n"][t] = fed.sum()
+        if fed.any():
+            ratio = np.log(depth[t][fed] / pred[t][fed])
+            out["z_log"][t] = ratio.mean() + m
+            out["z_var"][t] = ratio.var()
+        seen = scored[t] & np.isfinite(pred_gt[t]) & (pred_gt[t] > 0)
+        if seen.any():
+            out["oracle_log"][t] = np.log(gt[t][seen] / pred_gt[t][seen]).mean() + m
+    return out
+
+
 def drift_rows(scales: np.ndarray, ref_frames) -> tuple[np.ndarray, np.ndarray]:
     """(relative, absolute) per frame: |log(s_t / s_ref)| with s_ref the
     median scale over the reference frames (the first `ref_frames` of them,
@@ -770,6 +819,14 @@ HEADERS = {
         # what the frame was really given (run_dropout); absent before 2026-12-19
         "fed_share",
         "fed_corrupted",
+        # the prediction as a zero-mean-log shape and a scale, with the scale
+        # the fed pixels and the GT ask of that shape (scale_measurements):
+        # what scale_filters_eval.py filters after the fact
+        "log_gm",
+        "z_log",
+        "z_var",
+        "z_n",
+        "oracle_log",
     ],
     "response": ["curve", "perturbation", "clip", "frame", "u", "r", "q", "r_fed"],
     "splice": ["curve", "factor", "pair", "frame", "scale", "median_scaled_absrel"],
@@ -855,6 +912,7 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                 scenes[target] = running_log_scale(views, target)[0].cpu().numpy()
             scene = scenes[target]
             held = {}
+            measured = {name: np.full(len(gt), np.nan) for name in MEASUREMENTS}
             # shallow per-view copies: withhold_depth replaces tensors, never
             # writes into them, so the next curve still sees the full draw
             curve_views = [dict(v) for v in views]
@@ -874,6 +932,7 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                     withhold_frames(curve_views, curve.fed_mask(len(gt)))
                 pred = curve_depth(curve, model, curve_views, args.window, amp, held)
                 pred_gt = model_to_gt(pred, gt.shape[1:], box)
+                measured = scale_measurements(pred, pred_gt, gt, scored, curve_views)
             # what each frame was really given, after the schedule: the share
             # of its pixels fed (a scheduled frame whose draw fell on GT holes
             # has none) and the share of those a --noise changed
@@ -904,6 +963,7 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                     d1[i],
                     fed_share[i],
                     corrupted[i],
+                    *(measured[name][i] for name in MEASUREMENTS),
                 )
                 for i in range(len(s))
             ]
@@ -1088,7 +1148,9 @@ def plot_retention(args, curves, kept: dict, out: Path) -> None:
         color = _COLORS[k % len(_COLORS)]
         ax.plot(r["gap"], r["median"], color=color, linewidth=1.5, label=c.label)
         ax.fill_between(r["gap"], r["ci_low"], r["ci_high"], color=color, alpha=0.15)
-    ax.axvline(args.window - 0.5, color="#9ca3af", linestyle=":", linewidth=1)
+    # frame t reads the `window` frames before it: the one `window` after the
+    # last fed frame still has it cached, the next is the first without
+    ax.axvline(args.window + 0.5, color="#9ca3af", linestyle=":", linewidth=1)
     ax.set_xlabel("frames since the last metric observation")
     ax.set_ylabel("|log s_t|  (metric scale error)")
     ax.set_title(

@@ -619,7 +619,7 @@ def test_dropout_summary_splits_error_by_feed_and_plots_accuracy(tmp_path) -> No
     import argparse
 
     args = argparse.Namespace(ref_frames=2, dropout_at=None, window=3)
-    header = SD.header_for("dropout")
+    header = SD.header_for("dropout")[:13]  # before the scale-measurement columns
     late = SD.parse_curve("Late=/runs/x@fed:2-4")
     fed = late.fed_mask(8)
     rows = []
