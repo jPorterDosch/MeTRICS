@@ -62,7 +62,11 @@ from streamvggt.depth_cond import (
     simulate_sparse_depth,
 )
 from streamvggt.depth_cond.rays import angular_error_deg, ray_direction_loss
-from streamvggt.depth_cond.scale_token import scale_readout_loss, withhold_depth
+from streamvggt.depth_cond.scale_token import (
+    scale_readout_loss,
+    scale_temporal_loss,
+    withhold_depth,
+)
 from streamvggt.models.streamvggt import StreamCarry
 from eval.boundary import boundary_f1, fed_pixel_metrics
 from eval.temporal_consistency.metrics import depth_evaluation, tae
@@ -960,6 +964,7 @@ def train_loop(
             chunk = mcfg.train.bptt_chunk or S
             carry = StreamCarry() if mcfg.train.bptt_chunk is not None else None
             loss_value, loss_details = 0.0, {}
+            scale_before = None  # scale_temporal_loss's state across chunks
             for start in range(0, S, chunk):
                 views = batch[start : start + chunk]
                 share = len(views) / S
@@ -992,6 +997,18 @@ def train_loop(
                     )
                     loss = loss + st.readout_weight * readout
                     details["scale_readout"] = readout.detach()
+                    if st.temporal_weight > 0:
+                        # `scale_before`: the readout and target of the last
+                        # frame of the previous bptt chunk (None in the first
+                        # chunk), so the two neighbouring frames that fall in
+                        # different chunks are compared too. Unrelated to
+                        # depth dropout: the target is from the dense GT, so
+                        # every frame has one whether or not depth was fed.
+                        temporal, scale_before = scale_temporal_loss(
+                            result["pred"], batch, st.target, start, scale_before
+                        )
+                        loss = loss + st.temporal_weight * temporal
+                        details["scale_temporal"] = temporal.detach()
                     if st.target is ScaleTarget.ORACLE:
                         # to watch for a collapse: the depth losses no longer
                         # see the readout, so its error (scale_readout) and

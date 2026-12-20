@@ -358,7 +358,15 @@ class Aggregator(nn.Module):
                     )
                 gate_full = slice_expand_and_flatten(self._carry_gate, B, S_true)
                 gate = gate_full.reshape(B, -1, 1, 1)[:, -1]  # [B, 1, 1]: 0 on frame 0
-                scale_token = scale_token + self.scale_carry(scale_prev).reshape(B, 1, C) * gate
+                if hasattr(self.scale_carry, "embed"):
+                    # a bottleneck's few numbers are read in fp32 (see
+                    # StreamVGGT.scale_state), then join the token's dtype
+                    with torch.autocast(scale_prev.device.type, enabled=False):
+                        carried = self.scale_carry(scale_prev.float())
+                    carried = carried.to(scale_token.dtype)
+                else:
+                    carried = self.scale_carry(scale_prev)
+                scale_token = scale_token + carried.reshape(B, 1, C) * gate
             special.append(scale_token)
         elif scale_prev is not None:
             raise ValueError("scale_prev given to an aggregator without a scale token")

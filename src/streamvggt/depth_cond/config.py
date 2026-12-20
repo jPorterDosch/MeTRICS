@@ -534,6 +534,10 @@ class ScaleTokenCfg:
     # (scale_token.scale_readout_loss)
     readout_weight: float = 0.1
     target: ScaleTarget = ScaleTarget.MEDIAN_LOG
+    # weight of the readout's temporal loss: L1 between the change of the
+    # readout from frame t-1 to t and the change of its target
+    # (scale_token.scale_temporal_loss). 0: off, as every run before 2026-12-20
+    temporal_weight: float = 0.0
     # a factorised readout multiplies the depth head's map divided by its
     # geometric mean (mean log 0 over the frame) instead of the map as it is:
     # the readout is then the output's scale by construction, not only as far
@@ -550,8 +554,15 @@ class ScaleTokenCfg:
                 "scale_token.readout_weight must be finite and non-negative, got "
                 f"{self.readout_weight}"
             )
+        if not math.isfinite(self.temporal_weight) or self.temporal_weight < 0:
+            raise ValueError(
+                "scale_token.temporal_weight must be finite and non-negative, got "
+                f"{self.temporal_weight}"
+            )
         if not self.enabled:
             return
+        if self.temporal_weight > 0 and self.readout is ScaleReadout.NONE:
+            raise ValueError("scale_token.temporal_weight > 0 needs a readout")
         if self.readout is ScaleReadout.AUX and self.readout_weight == 0:
             raise ValueError(
                 "scale_token.readout=aux with readout_weight 0 trains a readout "

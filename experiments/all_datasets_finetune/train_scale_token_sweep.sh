@@ -211,7 +211,10 @@ MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-
 # the scale-belief ladder: the depth head's map normalised to mean log 0, the
 # readout trained towards the scale that shape needs (the oracle), the depth
 # losses on the shape at that scale. READOUT_WEIGHT overrides the 0.1 default.
-ORACLE="$FACT --scale-token.normalise --scale-token.target ORACLE"
+# The readout's temporal loss is on (weight as the readout loss's): with the
+# oracle target the depth losses, the temporal one included, no longer see the
+# readout, so nothing else holds its change from frame to frame.
+ORACLE="$FACT --scale-token.normalise --scale-token.target ORACLE --scale-token.temporal-weight 0.1"
 ARM_FLAGS=(
     "$COMMON --scale-token.no-enabled"
     "$COMMON --scale-token.enabled --scale-token.recurrent --scale-token.readout AUX"

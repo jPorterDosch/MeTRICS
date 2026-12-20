@@ -34,6 +34,7 @@ from streamvggt.depth_cond.model import MetricStreamVGGT
 from streamvggt.depth_cond.scale_token import (
     _fed_frames,
     oracle_log_scale,
+    scale_temporal_loss,
     running_log_scale,
     scale_readout_loss,
     withhold_depth,
@@ -823,3 +824,42 @@ def test_readout_carry_hands_on_one_number(monkeypatch):
             parts.append(depth_of(m(fs[a : a + 2], carry=carry)))
         assert carry.scale_prev.shape == (1, 1)
         assert torch.allclose(torch.cat(parts, 1), moved[:, :4], rtol=1e-4, atol=1e-6)
+
+
+def test_temporal_loss_holds_the_readouts_change_to_its_targets():
+    t = torch.tensor([[1.0, 1.2, 1.1, float("nan"), 1.5, 1.4]])
+
+    def preds(s):
+        return [{"scale_log": s[:, i], "scale_target": t[:, i]} for i in range(6)]
+
+    # a readout off by a constant changes exactly as its target does
+    loss, _ = scale_temporal_loss(
+        preds(t.nan_to_num(9.0) + 0.3), [], ScaleTarget.ORACLE
+    )
+    assert float(loss) < 1e-6
+    # a flicker around the target is what it charges for; pairs with a
+    # frame that has no target (3) do not count
+    s = t.nan_to_num(0.0) + torch.tensor([[0.0, 0.1, 0.0, 5.0, 0.0, 0.1]])
+    loss, _ = scale_temporal_loss(preds(s), [], ScaleTarget.ORACLE)
+    assert torch.isclose(loss, torch.tensor((0.1 + 0.1 + 0.1) / 3))
+    # in chunks, with the state handed on: the same pairs, the boundary's too
+    whole, _ = scale_temporal_loss(preds(s), [], ScaleTarget.ORACLE)
+    total, pairs, before = 0.0, 0, None
+    for a in (0, 2, 4):
+        part, before = scale_temporal_loss(
+            preds(s)[a : a + 2], [], ScaleTarget.ORACLE, a, before
+        )
+        n = 1  # valid pairs per chunk: (0,1) | (1,2) | (4,5); frame 3 has no target
+        total, pairs = total + n * float(part), pairs + n
+    assert abs(total / pairs - float(whole)) < 1e-6
+    # the boundary pair's gradient goes to the later frame only
+    s = s.clone().requires_grad_()
+    _, before = scale_temporal_loss(preds(s)[:2], [], ScaleTarget.ORACLE)
+    assert not before[0].requires_grad
+    with pytest.raises(ValueError, match="temporal_weight"):
+        ScaleTokenCfg(
+            enabled=True,
+            readout=ScaleReadout.NONE,
+            readout_weight=0,
+            temporal_weight=0.1,
+        ).validate()

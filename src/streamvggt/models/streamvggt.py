@@ -143,7 +143,11 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             return None
         token = aggregated_tokens_list[-1][:, -1, self.aggregator.scale_token_idx]
         if getattr(self, "scale_carry_readout", False):
-            return self.scale_head(token)[:, None]
+            # in fp32 whatever the caller's autocast: the state is ONE number,
+            # and bf16 would round a log scale of 2..4 to steps of 1/64 (1.6%
+            # of the scale) -- not the value that multiplies the output
+            with torch.autocast(token.device.type, enabled=False):
+                return self.scale_head(token.float())[:, None]
         return token
 
     def normalise_shape(self, depth: torch.Tensor) -> torch.Tensor:

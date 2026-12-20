@@ -837,11 +837,13 @@ def check_no_inverse_rotation(model, seed: int) -> None:
     )
 
 
-def build_tiny_scale_token_model():
+def build_tiny_scale_token_model(belief: bool = False):
     """build_tiny_model's architecture with a recurrent scale token and a
     factorised readout, every scale module forced away from its zero init
     (zero-init carry and readout are no-ops, and the graph would match eager
-    whether or not it carried them)."""
+    whether or not it carried them). `belief`: the scale-belief arms' model,
+    its shape normalised and the token carrying only its readout
+    (ScaleTokenCfg.normalise, carry=readout)."""
     torch.manual_seed(MODEL_SEED)
     model = build_tiny_model()
     agg = model.aggregator
@@ -855,6 +857,7 @@ def build_tiny_scale_token_model():
         patch_embed="conv",
         scale_token=True,
         scale_recurrent=True,
+        scale_carry_dim=1 if belief else None,
     )
     tiny.load_state_dict(agg.state_dict(), strict=False)
     g = torch.Generator().manual_seed(MODEL_SEED + 1)
@@ -872,6 +875,8 @@ def build_tiny_scale_token_model():
             0.1 * torch.randn(model.scale_head.net[-1].weight.shape, generator=g)
         )
     model.scale_factorised = True
+    model.scale_normalised = belief
+    model.scale_carry_readout = belief
     return model.eval()
 
 
@@ -886,7 +891,14 @@ def check_scale_token_export(args) -> None:
     only the wrapper."""
     from eval.streaming_window import stream_depth
 
-    model = build_tiny_scale_token_model()
+    for belief in (False, True):
+        _check_scale_token_export(args, belief, stream_depth)
+
+
+def _check_scale_token_export(args, belief: bool, stream_depth) -> None:
+    """One model of check_scale_token_export: the free token, or the
+    scale-belief one (normalised shape, a state of one number)."""
+    model = build_tiny_scale_token_model(belief)
     h, w = SMOKE_HW
     wrapper = StreamingDepthExport(model, image_hw=(h, w), window=3)
     if (
@@ -913,8 +925,12 @@ def check_scale_token_export(args) -> None:
         step = export_step(wrapper, ns, os.path.join(td, "tiny_scale_step.onnx"))
         probe_frame0(step, wrapper, ns)
         validate_rollout(step, wrapper, ns, n_frames=6)
+    state = wrapper.empty_cache()[-1].shape
+    if state != ((1, 1) if belief else (1, 128)):
+        raise AssertionError(f"scale state shape {tuple(state)} (belief={belief})")
     print(
-        "[export-smoke] scale token: OK (51 in / 51 out, carry gated off at "
+        f"[export-smoke] scale token{' (normalised, readout carry)' if belief else ''}: "
+        "OK (51 in / 51 out, carry gated off at "
         f"frame 0, rollout past the window; wrapper vs stream_depth {diff:.1e})"
     )
 

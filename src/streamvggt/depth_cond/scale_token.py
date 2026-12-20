@@ -138,32 +138,71 @@ def _log_quantile(views: list[dict], q: float, running: bool) -> torch.Tensor:
     return torch.stack(out, dim=1)
 
 
-def scale_readout_loss(
-    preds: list[dict],
-    views: list[dict],
-    target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
-    first_frame: int = 0,
-) -> torch.Tensor:
-    """Mean |readout_t - running_log_scale_t| over the frames and clips with a
-    target (zero loss if none has one).
-
-    `views` is always the whole clip, from its frame 0. `preds` may cover only
-    part of it (one chunk, train.bptt_chunk): the frames first_frame,
-    first_frame + 1, ... The whole clip is needed either way, because frame
-    t's target is a statistic of the GT depth of frames 0..t, so a chunk's
-    targets depend on the frames before the chunk."""
-    s = torch.stack([p["scale_log"] for p in preds], dim=1)  # [B, len(preds)]
+def _readout_and_target(
+    preds: list[dict], views: list[dict], target: ScaleTarget, first_frame: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """([B, len(preds)] readouts, their targets -- NaN where a frame has
+    none) of one chunk of a clip; see scale_readout_loss."""
+    s = torch.stack([p["scale_log"] for p in preds], dim=1)
     last = first_frame + len(preds)
     if ScaleTarget(target) is ScaleTarget.ORACLE:
         # each frame's own (scale_by_oracle wrote it); no earlier frame enters
         target = torch.stack([p["scale_target"] for p in preds], dim=1)
     else:
         target = running_log_scale(views[:last], target)[:, first_frame:]
-    target = target.to(device=s.device, dtype=s.dtype)
+    return s, target.to(device=s.device, dtype=s.dtype)
+
+
+def scale_readout_loss(
+    preds: list[dict],
+    views: list[dict],
+    target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
+    first_frame: int = 0,
+) -> torch.Tensor:
+    """Mean |readout_t - target_t| over the frames and clips with a target
+    (zero loss if none has one).
+
+    `views` is always the whole clip, from its frame 0. `preds` may cover only
+    part of it (one chunk, train.bptt_chunk): the frames first_frame,
+    first_frame + 1, ... The whole clip is needed either way, because frame
+    t's target is a statistic of the GT depth of frames 0..t, so a chunk's
+    targets depend on the frames before the chunk."""
+    s, target = _readout_and_target(preds, views, target, first_frame)
     keep = torch.isfinite(target)
     if not keep.any():
         return s.sum() * 0.0
     return (s[keep] - target[keep]).abs().mean()
+
+
+def scale_temporal_loss(
+    preds: list[dict],
+    views: list[dict],
+    target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
+    first_frame: int = 0,
+    before: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """(loss, state for the next chunk). The loss is the mean over
+    consecutive frames of |(s_t - s_{t-1}) - (target_t - target_{t-1})|: the
+    readout must CHANGE from one frame to the next as its target does. The
+    per-frame loss (scale_readout_loss) leaves a readout free to flicker
+    around a steady target; with the oracle target no depth loss sees the
+    readout either, so nothing else holds its frame-to-frame change.
+
+    preds / views / first_frame as scale_readout_loss. `before`: what the
+    previous chunk of the same clip returned, for the pair that straddles the
+    two chunks (its readout is detached: the gradient of that pair goes to
+    this chunk's frame only). A pair counts when both its frames have a
+    target; zero loss if none does."""
+    s, target = _readout_and_target(preds, views, target, first_frame)
+    state = (s[:, -1].detach(), target[:, -1])
+    if before is not None:
+        s = torch.cat([before[0][:, None].to(s), s], dim=1)
+        target = torch.cat([before[1][:, None].to(target), target], dim=1)
+    diff = (s[:, 1:] - s[:, :-1]) - (target[:, 1:] - target[:, :-1])
+    keep = torch.isfinite(diff)
+    if not keep.any():
+        return s.sum() * 0.0, state
+    return diff[keep].abs().mean(), state
 
 
 def withhold_depth_tail(
