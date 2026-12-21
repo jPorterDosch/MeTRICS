@@ -422,7 +422,12 @@ class StreamingDepthExport(nn.Module):
         if self.has_scale_state:
             # the token (frame + global halves), or the one number it reads out
             dim = 2 * self.aggregator.scale_token.shape[-1]
-            cache.append(torch.zeros(b, 1 if self.scale_carry_readout else dim))
+            # (its log scale, and its log sigma for a Gaussian belief)
+            cache.append(
+                torch.zeros(
+                    b, self.scale_head.outputs if self.scale_carry_readout else dim
+                )
+            )
         return cache
 
     def carried_input_names(self) -> list[str]:
@@ -540,9 +545,10 @@ class StreamingDepthExport(nn.Module):
             out_cache += [k[:, :, -self.window :], v[:, :, -self.window :]]
         if self.has_scale_state:
             token = tokens[-1][:, -1, idx]  # this frame's token, [B, 2C]
-            # StreamVGGT.scale_state: the token, or only its readout, [B, 1]
+            # StreamVGGT.scale_state: the token, or only what its readout
+            # says, [B, 1] or [B, 2]
             out_cache.append(
-                self.scale_head(token)[:, None] if self.scale_carry_readout else token
+                self.scale_head.belief(token) if self.scale_carry_readout else token
             )
 
         # outputs deliberately stay in the rotated (network) orientation --

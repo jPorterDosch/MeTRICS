@@ -52,6 +52,7 @@ class MetricStreamVGGT(nn.Module):
             scale_factorised=st.enabled and st.readout is ScaleReadout.FACTORISED,
             scale_normalised=st.enabled and st.normalise,
             scale_carry_readout=st.enabled and st.carry is ScaleCarry.READOUT,
+            scale_sigma=st.enabled and st.sigma,
             ray_head=cfg.ray_head.enabled,
         )
 

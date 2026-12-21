@@ -62,6 +62,7 @@ def tiny(
     seed=0,
     normalised=False,
     carry_readout=False,
+    sigma=False,
 ):
     """StreamVGGT's structure at toy width (24 blocks: the DPT heads read
     layers 4 / 11 / 17 / 23). Special tokens forced apart: at their 1e-6 init
@@ -79,14 +80,14 @@ def tiny(
         patch_embed="conv",
         scale_token=scale_token,
         scale_recurrent=recurrent,
-        scale_carry_dim=1 if carry_readout else None,
+        scale_carry_dim=(2 if sigma else 1) if carry_readout else None,
     )
     dpt = dict(features=16, out_channels=[16, 16, 16, 16], conf_activation="expp1")
     m.depth_head = DPTHead(dim_in=2 * DIM, output_dim=2, activation="exp", **dpt)
     m.point_head = DPTHead(dim_in=2 * DIM, output_dim=4, activation="inv_log", **dpt)
     m.camera_head = CameraHead(dim_in=2 * DIM, trunk_depth=1, num_heads=2)
     m.track_head = None
-    m.scale_head = ScaleReadoutHead(2 * DIM, hidden=8) if readout else None
+    m.scale_head = ScaleReadoutHead(2 * DIM, hidden=8, sigma=sigma) if readout else None
     m.scale_factorised = factorised
     m.scale_normalised = normalised
     m.scale_carry_readout = carry_readout
@@ -263,6 +264,7 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None, ray=None):
         scale_factorised,
         scale_normalised=False,
         scale_carry_readout=False,
+        scale_sigma=False,
         ray_head=False,
     ):
         m = tiny(
@@ -272,6 +274,7 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None, ray=None):
             scale_factorised,
             normalised=scale_normalised,
             carry_readout=scale_carry_readout,
+            sigma=scale_sigma,
         )
         m.ray_head = RayDirectionHead(2 * DIM, hidden=8) if ray_head else None
         return m
@@ -862,4 +865,79 @@ def test_temporal_loss_holds_the_readouts_change_to_its_targets():
             readout=ScaleReadout.NONE,
             readout_weight=0,
             temporal_weight=0.1,
+        ).validate()
+
+
+# --- scale belief, chunk 4: a Gaussian belief over the log scale ---
+def test_sigma_head_adds_a_log_sigma_and_leaves_the_mean_alone():
+    plain = ScaleReadoutHead(2 * DIM, hidden=8)
+    belief = ScaleReadoutHead(2 * DIM, hidden=8, sigma=True)
+    with torch.no_grad():
+        for p in belief.parameters():
+            p.normal_(std=0.5)
+    token = torch.randn(3, 4, 2 * DIM)
+    out = belief.belief(token)
+    assert out.shape == (3, 4, 2) and torch.equal(belief(token), out[..., 0])
+    lo, hi = ScaleReadoutHead.LOG_SIGMA
+    with torch.no_grad():
+        belief.net[-1].bias[1] = 50.0
+    assert float(belief.belief(token)[..., 1].max()) == hi and lo < hi
+    assert plain.belief(token).shape == (3, 4, 1)
+    assert torch.equal(plain(token), plain.belief(token)[..., 0])
+
+
+def test_gaussian_readout_loss_is_the_negative_log_likelihood():
+    t = torch.tensor([[1.0, 2.0, float("nan")]])
+    s = torch.tensor([[1.3, 1.6, 0.0]])
+
+    def loss(log_sigma):
+        preds = [
+            {
+                "scale_log": s[:, i],
+                "scale_target": t[:, i],
+                "scale_log_sigma": torch.full((1,), log_sigma),
+            }
+            for i in range(3)
+        ]
+        return float(scale_readout_loss(preds, [], ScaleTarget.ORACLE, nll=True))
+
+    ref = torch.distributions.Normal(s[0, :2], 0.5)
+    assert abs(loss(math.log(0.5)) + float(ref.log_prob(t[0, :2]).mean())) < 1e-6
+    # least when sigma is the size of the error (rms 0.354): a belief neither
+    # too sure nor too wide
+    rms = math.sqrt((0.3**2 + 0.4**2) / 2)
+    assert loss(math.log(rms)) < min(loss(math.log(rms / 2)), loss(math.log(rms * 2)))
+
+
+def test_gaussian_belief_is_carried_as_mean_and_log_sigma(monkeypatch):
+    cfg = ScaleTokenCfg(**ORACLE, carry=ScaleCarry.READOUT, sigma=True)
+    m = metric_model(monkeypatch, cfg, window=2).eval()
+    agg = m.model.aggregator
+    assert agg.scale_carry.embed.in_features == 2
+    fs = gt_frames(S=5)
+    with torch.no_grad():
+        m.model.scale_head.net[-1].bias.copy_(torch.tensor([0.7, -1.0]))
+        agg.scale_carry.proj.weight.normal_(std=0.5)
+        out = m(fs)
+        base = depth_of(out)
+        sigma = torch.stack([r["scale_log_sigma"] for r in out.ress], 1)
+        assert sigma.shape == (1, 5)
+        # the sigma carried changes what the next frames predict: it is state
+        m.model.scale_head.net[-1].bias[1] = 1.0
+        wider = depth_of(m(fs))
+        assert torch.allclose(wider[:, 0], base[:, 0], rtol=1e-5)
+        assert not torch.allclose(wider[:, 1:], base[:, 1:])
+        streamed = stream_depth(m, fs, 2, amp=False)
+        assert np.allclose(streamed, wider[0, ..., 0].numpy(), rtol=1e-4, atol=1e-5)
+        carry = StreamCarry()
+        m(fs[:2], carry=carry)
+        assert carry.scale_prev.shape == (1, 2)
+    m.train()
+    out = m(fs)
+    loss = scale_readout_loss(out.ress, fs, ScaleTarget.ORACLE, nll=True)
+    (g,) = torch.autograd.grad(loss, m.model.scale_head.net[-1].bias)
+    assert float(g[0].abs()) > 0 and float(g[1].abs()) > 0
+    with pytest.raises(ValueError, match="sigma"):
+        ScaleTokenCfg(
+            enabled=True, readout=ScaleReadout.NONE, readout_weight=0, sigma=True
         ).validate()

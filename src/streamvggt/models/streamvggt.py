@@ -34,18 +34,34 @@ class ScaleReadoutHead(nn.Module):
     """[..., 2C] last-layer scale token -> [...] log scale. The last layer is
     zero-init, so the readout starts at 0: a factorised output starts as the
     depth head's own (of the model WITH the token, which the extra token has
-    already moved slightly off the pretrained one)."""
+    already moved slightly off the pretrained one).
 
-    def __init__(self, dim_in: int, hidden: int = 256):
+    `sigma`: a second output, the log of the standard deviation of a Gaussian
+    belief over the log scale whose mean is the first (belief). It starts at
+    0 too: sigma = 1, a belief as wide as the scales of a room and a street
+    are apart. forward() stays the log scale alone."""
+
+    # log sigma is kept in a range a loss cannot run away in: 0.002 .. 20
+    LOG_SIGMA = (-6.0, 3.0)
+
+    def __init__(self, dim_in: int, hidden: int = 256, sigma: bool = False):
         super().__init__()
+        self.outputs = 2 if sigma else 1
         self.net = nn.Sequential(
-            nn.LayerNorm(dim_in), nn.Linear(dim_in, hidden), nn.GELU(), nn.Linear(hidden, 1)
+            nn.LayerNorm(dim_in), nn.Linear(dim_in, hidden), nn.GELU(), nn.Linear(hidden, self.outputs)
         )
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
+    def belief(self, token: torch.Tensor) -> torch.Tensor:
+        """[..., outputs]: the log scale, then (with `sigma`) log sigma."""
+        out = self.net(token.float())
+        if self.outputs == 1:
+            return out
+        return torch.cat([out[..., :1], out[..., 1:].clamp(*self.LOG_SIGMA)], dim=-1)
+
     def forward(self, token: torch.Tensor) -> torch.Tensor:
-        return self.net(token.float()).squeeze(-1)
+        return self.net(token.float())[..., 0]
 
 
 class RayDirectionHead(nn.Module):
@@ -79,6 +95,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         scale_factorised=False,
         scale_normalised=False,
         scale_carry_readout=False,
+        scale_sigma=False,
         ray_head=False,
     ):
         """scale_*: the optional scale token (depth_cond ScaleTokenCfg). Off:
@@ -87,7 +104,9 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         scale_normalised first divides the depth head's map by its geometric
         mean (normalise_shape), so the readout alone sets the scale;
         scale_carry_readout carries the readout to the next frame in place of
-        the token (scale_state).
+        the token (scale_state); scale_sigma gives the readout a second
+        output, the log sigma of a Gaussian belief (ScaleReadoutHead), which
+        a carried readout then includes.
         ray_head: the per-patch ray direction head (depth_cond RayHeadCfg)."""
         super().__init__()
         if scale_factorised and not scale_readout:
@@ -98,6 +117,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             raise ValueError("scale_normalised needs scale_factorised")
         if scale_carry_readout and not (scale_readout and scale_recurrent):
             raise ValueError("scale_carry_readout needs scale_readout and scale_recurrent")
+        if scale_sigma and not scale_readout:
+            raise ValueError("scale_sigma needs scale_readout")
 
         self.aggregator = Aggregator(
             img_size=img_size,
@@ -105,13 +126,15 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             embed_dim=embed_dim,
             scale_token=scale_token,
             scale_recurrent=scale_recurrent,
-            scale_carry_dim=1 if scale_carry_readout else None,
+            scale_carry_dim=(2 if scale_sigma else 1) if scale_carry_readout else None,
         )
         self.camera_head = CameraHead(dim_in=2 * embed_dim)
         self.point_head = DPTHead(dim_in=2 * embed_dim, output_dim=4, activation="inv_log", conf_activation="expp1")
         self.depth_head = DPTHead(dim_in=2 * embed_dim, output_dim=2, activation="exp", conf_activation="expp1")
         self.track_head = TrackHead(dim_in=2 * embed_dim, patch_size=patch_size)
-        self.scale_head = ScaleReadoutHead(2 * embed_dim) if scale_readout else None
+        self.scale_head = (
+            ScaleReadoutHead(2 * embed_dim, sigma=scale_sigma) if scale_readout else None
+        )
         self.scale_factorised = scale_factorised
         self.scale_normalised = scale_normalised
         self.scale_carry_readout = scale_carry_readout
@@ -133,21 +156,31 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             return None
         return self.scale_head(aggregated_tokens_list[-1][:, :, self.aggregator.scale_token_idx])
 
+    def scale_log_sigma(self, aggregated_tokens_list) -> Optional[torch.Tensor]:
+        """[B, S] log sigma of the readout's Gaussian belief over the log
+        scale, or None for a readout without one."""
+        if self.scale_head is None or self.scale_head.outputs == 1:
+            return None
+        token = aggregated_tokens_list[-1][:, :, self.aggregator.scale_token_idx]
+        return self.scale_head.belief(token)[..., 1]
+
     def scale_state(self, aggregated_tokens_list) -> Optional[torch.Tensor]:
         """The next frame's `scale_prev` for a recurrent token (None
         otherwise): the newest frame's last-layer scale token, [B, 2C], or,
-        with scale_carry_readout, only what its readout says, [B, 1] -- the
-        bottleneck: nothing else of the token reaches the next frame through
-        this path (the cached keys and values of the window still do)."""
+        with scale_carry_readout, only what its readout says, [B, 1] (the log
+        scale) or [B, 2] (with its log sigma) -- the bottleneck: nothing else
+        of the token reaches the next frame through this path (the cached
+        keys and values of the window still do)."""
         if self.aggregator.scale_carry is None:
             return None
         token = aggregated_tokens_list[-1][:, -1, self.aggregator.scale_token_idx]
         if getattr(self, "scale_carry_readout", False):
-            # in fp32 whatever the caller's autocast: the state is ONE number,
-            # and bf16 would round a log scale of 2..4 to steps of 1/64 (1.6%
-            # of the scale) -- not the value that multiplies the output
+            # in fp32 whatever the caller's autocast: the state is one or two
+            # numbers, and bf16 would round a log scale of 2..4 to steps of
+            # 1/64 (1.6% of the scale) -- not the value that multiplies the
+            # output
             with torch.autocast(token.device.type, enabled=False):
-                return self.scale_head(token.float())[:, None]
+                return self.scale_head.belief(token.float())
         return token
 
     def normalise_shape(self, depth: torch.Tensor) -> torch.Tensor:
@@ -216,6 +249,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
 
         with torch.cuda.amp.autocast(enabled=False):
             scale_log = self.scale_log(aggregated_tokens_list)  # [B, S] or None
+            scale_sigma = self.scale_log_sigma(aggregated_tokens_list)  # [B, S] or None
             ray_dirs = self.ray_dirs(aggregated_tokens_list, patch_start_idx)
             if self.camera_head is not None:
                 pose_enc_list = self.camera_head(aggregated_tokens_list)
@@ -268,6 +302,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                     **({'scale_log': scale_log[:, s],  # [B]
                         'depth_shape': predictions['depth_shape'][:, s]}  # [B, H, W, 1]
                     if scale_log is not None else {}),
+                    **({'scale_log_sigma': scale_sigma[:, s]}  # [B]
+                    if scale_sigma is not None else {}),
                     **({'ray_dirs': ray_dirs[:, s]}  # [B, P, 3]
                     if ray_dirs is not None else {}),
                 }
@@ -385,6 +421,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                     camera_pose = pose_enc[:, 0, :]
 
                 scale_log = self.scale_log(aggregated_tokens)
+                scale_sigma = self.scale_log_sigma(aggregated_tokens)
                 ray_dirs = self.ray_dirs(aggregated_tokens, patch_start_idx)
                 if self.depth_head is not None:
                     depth, depth_conf = self.depth_head(
@@ -429,6 +466,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                 **({'scale_log': scale_log[:, 0],  # [B]
                     'depth_shape': depth_shape}  # [B, H, W, 1]
                 if scale_log is not None else {}),
+                **({'scale_log_sigma': scale_sigma[:, 0]}  # [B]
+                if scale_sigma is not None else {}),
                 **({'ray_dirs': ray_dirs[:, 0]}  # [B, P, 3]
                 if ray_dirs is not None else {}),
             })

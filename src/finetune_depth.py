@@ -993,7 +993,7 @@ def train_loop(
                     # the target at frame t reads frames 0..t (`start` is the
                     # chunk's first frame in the clip)
                     readout = scale_readout_loss(
-                        result["pred"], batch, st.target, first_frame=start
+                        result["pred"], batch, st.target, start, nll=st.sigma
                     )
                     loss = loss + st.readout_weight * readout
                     details["scale_readout"] = readout.detach()
@@ -1016,8 +1016,19 @@ def train_loop(
                         s = torch.stack([p["scale_log"] for p in result["pred"]])
                         t = torch.stack([p["scale_target"] for p in result["pred"]])
                         details["scale_log_mean"] = s.detach().float().mean()
-                        if torch.isfinite(t).any():
-                            details["scale_target_mean"] = t[torch.isfinite(t)].mean()
+                        ok = torch.isfinite(t)
+                        if ok.any():
+                            details["scale_target_mean"] = t[ok].mean()
+                            # the same in every arm (scale_readout is an L1 or
+                            # a likelihood, by arm)
+                            details["scale_abs_error"] = (
+                                (s.detach().float() - t)[ok].abs().mean()
+                            )
+                    if st.sigma:
+                        log_sigma = torch.stack(
+                            [p["scale_log_sigma"] for p in result["pred"]]
+                        )
+                        details["scale_sigma_mean"] = log_sigma.detach().exp().mean()
                 if mcfg.ray_head.enabled:
                     rays = ray_direction_loss(
                         result["pred"], result["views"], unwrapped_model.patch_size

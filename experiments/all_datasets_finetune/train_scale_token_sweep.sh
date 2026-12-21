@@ -45,6 +45,9 @@
 #        the depth losses on the shape at the oracle's scale
 #   10   as arm 9, the token carrying only its readout to the next frame
 #        (--scale-token.carry READOUT): the scalar bottleneck
+#   11   as arm 10, the readout a Gaussian belief (--scale-token.sigma): a
+#        second output, its log sigma, carried with the mean; the readout
+#        loss is the belief's negative log likelihood of the oracle
 #
 # Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
 # the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
@@ -204,7 +207,7 @@ HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
 ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
            token_rec_fact_frame_median token_rec_fact_p90
            window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray
-           token_rec_oracle scalar_rec_oracle)
+           token_rec_oracle scalar_rec_oracle gauss_rec_oracle)
 COMMON="--depth-cond.encoder PREFILL_CONV --train.window 8 --train-dataset.num-views 16 --train.depth-dropout-p 0.5 --train.depth-dropout-last-start 7"
 FACT="--scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
 MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-weights 1 1 1 1"
@@ -227,6 +230,7 @@ ARM_FLAGS=(
     "$COMMON $FACT --ray-head.enabled"
     "$COMMON $ORACLE"
     "$COMMON $ORACLE --scale-token.carry READOUT"
+    "$COMMON $ORACLE --scale-token.carry READOUT --scale-token.sigma"
 )
 
 REPO=${REPO:-/nfs/home/jdosch1/brown-visual-computing/MeTRICS}  # a worktree before merge

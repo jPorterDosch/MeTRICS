@@ -155,7 +155,9 @@ class ScaleCarry(str, enum.Enum):
     """What a recurrent scale token hands to the next frame."""
 
     TOKEN = "token"  # its whole last-layer output, 2C numbers: a free state
-    # only its readout, one log scale: a bottleneck, the state is the estimate
+    # only its readout: a bottleneck, the state is the estimate. One log scale,
+    # or with scale_token.sigma two numbers, the mean and log sigma of a
+    # Gaussian belief over it
     READOUT = "readout"
 
 
@@ -544,6 +546,11 @@ class ScaleTokenCfg:
     # as the readout loss pins it
     normalise: bool = False
     carry: ScaleCarry = ScaleCarry.TOKEN
+    # the readout is a Gaussian belief over the log scale: a second output,
+    # its log sigma, and the readout loss its negative log likelihood of the
+    # target (scale_token.scale_readout_loss) in place of the L1. The output
+    # still uses the mean. With carry=readout the state is (mean, log sigma).
+    sigma: bool = False
 
     def validate(self) -> None:
         self.readout = ScaleReadout(self.readout)
@@ -571,6 +578,13 @@ class ScaleTokenCfg:
         if self.readout is ScaleReadout.NONE and self.readout_weight > 0:
             raise ValueError(
                 "scale_token.readout_weight > 0 needs a readout (aux or factorised)"
+            )
+        if self.sigma and (
+            self.readout is ScaleReadout.NONE or self.readout_weight == 0
+        ):
+            raise ValueError(
+                "scale_token.sigma needs a readout with a weighted loss: only "
+                "the likelihood trains a sigma"
             )
         if self.normalise and self.readout is not ScaleReadout.FACTORISED:
             raise ValueError("scale_token.normalise needs readout=factorised")

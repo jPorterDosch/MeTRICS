@@ -138,6 +138,9 @@ def _log_quantile(views: list[dict], q: float, running: bool) -> torch.Tensor:
     return torch.stack(out, dim=1)
 
 
+_HALF_LOG_2PI = 0.5 * math.log(2 * math.pi)
+
+
 def _readout_and_target(
     preds: list[dict], views: list[dict], target: ScaleTarget, first_frame: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -158,9 +161,14 @@ def scale_readout_loss(
     views: list[dict],
     target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
     first_frame: int = 0,
+    nll: bool = False,
 ) -> torch.Tensor:
     """Mean |readout_t - target_t| over the frames and clips with a target
-    (zero loss if none has one).
+    (zero loss if none has one). `nll` (ScaleTokenCfg.sigma): the mean
+    negative log likelihood of the target under the readout's Gaussian belief
+    N(scale_log, exp(scale_log_sigma)^2) instead -- a proper score, least
+    when the belief is the distribution of the target given what the model
+    saw; it can be negative.
 
     `views` is always the whole clip, from its frame 0. `preds` may cover only
     part of it (one chunk, train.bptt_chunk): the frames first_frame,
@@ -169,9 +177,15 @@ def scale_readout_loss(
     targets depend on the frames before the chunk."""
     s, target = _readout_and_target(preds, views, target, first_frame)
     keep = torch.isfinite(target)
+    if not nll:
+        if not keep.any():
+            return s.sum() * 0.0
+        return (s[keep] - target[keep]).abs().mean()
+    log_sigma = torch.stack([p["scale_log_sigma"] for p in preds], dim=1)
     if not keep.any():
-        return s.sum() * 0.0
-    return (s[keep] - target[keep]).abs().mean()
+        return (s.sum() + log_sigma.sum()) * 0.0
+    z = (target[keep] - s[keep]) * torch.exp(-log_sigma[keep])
+    return (0.5 * z.square() + log_sigma[keep] + _HALF_LOG_2PI).mean()
 
 
 def scale_temporal_loss(
