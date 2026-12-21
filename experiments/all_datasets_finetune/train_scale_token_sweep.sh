@@ -48,6 +48,11 @@
 #   11   as arm 10, the readout a Gaussian belief (--scale-token.sigma): a
 #        second output, its log sigma, carried with the mean; the readout
 #        loss is the belief's negative log likelihood of the oracle
+#   12-14  as arms 9-11, mixed dropout kinds. THE MAIN COMPARISON of the
+#        scale belief (2026-12-20), against arm 7 on the same long clips
+#        (CLIP=128): the question is about depth that comes and goes, which
+#        TAIL dropout on 16-frame clips never trains on. Arms 9-11 are their
+#        16-frame TAIL controls. As arms 6-7: not on 16-frame clips.
 #
 # Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
 # the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
@@ -109,6 +114,7 @@
 #
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
 #   ACCUM=8 HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
+#   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=12-14 ...   # the scale belief, against arm 7
 #
 # Every arm: the conv-stem encoder (PREFILL_CONV, the encoder sweep's best,
 # 960e8e2d2bc2b5cc, no edge loss), token injection, LoRA, tube-mask sparsity,
@@ -207,7 +213,8 @@ HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
 ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
            token_rec_fact_frame_median token_rec_fact_p90
            window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray
-           token_rec_oracle scalar_rec_oracle gauss_rec_oracle)
+           token_rec_oracle scalar_rec_oracle gauss_rec_oracle
+           token_rec_oracle_mixed scalar_rec_oracle_mixed gauss_rec_oracle_mixed)
 COMMON="--depth-cond.encoder PREFILL_CONV --train.window 8 --train-dataset.num-views 16 --train.depth-dropout-p 0.5 --train.depth-dropout-last-start 7"
 FACT="--scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
 MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-weights 1 1 1 1"
@@ -231,6 +238,9 @@ ARM_FLAGS=(
     "$COMMON $ORACLE"
     "$COMMON $ORACLE --scale-token.carry READOUT"
     "$COMMON $ORACLE --scale-token.carry READOUT --scale-token.sigma"
+    "$COMMON $MIXED $ORACLE"
+    "$COMMON $MIXED $ORACLE --scale-token.carry READOUT"
+    "$COMMON $MIXED $ORACLE --scale-token.carry READOUT --scale-token.sigma"
 )
 
 REPO=${REPO:-/nfs/home/jdosch1/brown-visual-computing/MeTRICS}  # a worktree before merge

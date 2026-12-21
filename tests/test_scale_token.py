@@ -881,7 +881,18 @@ def test_sigma_head_adds_a_log_sigma_and_leaves_the_mean_alone():
     lo, hi = ScaleReadoutHead.LOG_SIGMA
     with torch.no_grad():
         belief.net[-1].bias[1] = 50.0
-    assert float(belief.belief(token)[..., 1].max()) == hi and lo < hi
+    assert abs(float(belief.belief(token)[..., 1].max()) - hi) < 1e-4 and lo < hi
+    # the bounds are soft: past one, log sigma still has a gradient to return by
+    with torch.no_grad():
+        belief.net[-1].weight[1] = 0.0
+        belief.net[-1].bias[1] = lo - 3.0
+    low = belief.belief(token)[..., 1]
+    assert float(low.min()) >= lo and float(low.max()) < lo + 0.1
+    (grad,) = torch.autograd.grad(low.sum(), belief.net[-1].bias)
+    assert float(grad[1]) > 0.0
+    # a new head starts at sigma = 1
+    fresh = ScaleReadoutHead(2 * DIM, hidden=8, sigma=True).belief(token)[..., 1]
+    assert float(fresh.abs().max()) < 0.01
     assert plain.belief(token).shape == (3, 4, 1)
     assert torch.equal(plain(token), plain.belief(token)[..., 0])
 

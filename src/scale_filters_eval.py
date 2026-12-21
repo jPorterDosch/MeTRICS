@@ -46,6 +46,9 @@ from eval import scale_filters as SF  # noqa: E402
 ALPHAS = (0.5, 0.7, 0.8, 0.9, 0.95)
 QS = tuple(10.0**e for e in np.arange(-6.0, -1.9, 0.5))  # per-frame variance of s
 R_SCALES = (1.0, 3.0, 10.0, 30.0, 100.0)
+# variance of z_t that its pixels do not show (measurement_variance); 0.01 is
+# a 10% error of the whole frame
+R_FLOORS = (0.0, 1e-4, 1e-3, 3e-3, 1e-2, 3e-2)
 JUMPS = (0.0, 0.01)
 # bins of the histogram filter: 0.01 wide on a correction, 0.02 on a scale.
 # A belief left without depth spreads until it fills the bins, and its mean
@@ -67,7 +70,12 @@ def estimates(kind: str, mode: str, params: dict, clip: dict) -> dict:
     the edges of frame t being edges + shift[t])}."""
     base = clip["m"] if mode == "residual" else np.zeros_like(clip["m"])
     x = clip["z"] - base
-    R = SF.measurement_variance(clip["z_var"], clip["z_n"], params.get("r_scale", 1.0))
+    R = SF.measurement_variance(
+        clip["z_var"],
+        clip["z_n"],
+        params.get("r_scale", 1.0),
+        params.get("r_floor", 0.0),
+    )
     if kind == "hold":
         out = {"point": SF.hold(x)}
     elif kind == "ema":
@@ -94,7 +102,10 @@ def estimates(kind: str, mode: str, params: dict, clip: dict) -> dict:
 GRIDS = {
     "hold": [{}],
     "ema": [{"alpha": a} for a in ALPHAS],
-    "kalman": [{"q": q, "r_scale": r} for q, r in itertools.product(QS, R_SCALES)],
+    "kalman": [
+        {"q": q, "r_scale": r, "r_floor": f}
+        for q, r, f in itertools.product(QS, R_SCALES, R_FLOORS)
+    ],
 }
 # the histogram filter read as its mean, its median and its mode: three
 # filters, each tuned on its own. Its mean is pulled to the middle of the bins
@@ -102,8 +113,8 @@ GRIDS = {
 # jump is tuned too (0: a random walk only).
 for _rule in ("", "_median", "_mode"):
     GRIDS[f"histogram{_rule}"] = [
-        {"q": q, "r_scale": r, "jump": j}
-        for q, r, j in itertools.product(QS, R_SCALES, JUMPS)
+        {"q": q, "r_scale": r, "r_floor": f, "jump": j}
+        for q, r, f, j in itertools.product(QS, R_SCALES, R_FLOORS, JUMPS)
     ]
 BELIEFS = ("kalman", "histogram")  # scored as distributions too
 
@@ -346,7 +357,13 @@ def main() -> None:
                 "window": summary["window"],
                 "density": summary.get("density"),
                 "noise": summary.get("settings", {}).get("noise"),
-                "grids": {"alpha": ALPHAS, "q": QS, "r_scale": R_SCALES, "jump": JUMPS},
+                "grids": {
+                    "alpha": ALPHAS,
+                    "q": QS,
+                    "r_scale": R_SCALES,
+                    "r_floor": R_FLOORS,
+                    "jump": JUMPS,
+                },
                 "curves": results,
             },
             f,

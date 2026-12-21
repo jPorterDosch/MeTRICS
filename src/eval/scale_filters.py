@@ -31,14 +31,18 @@ import numpy as np
 PATCH_PIXELS = 14 * 14  # fed pixels come in whole patches: one sample each
 
 
-def measurement_variance(pixel_var: np.ndarray, pixels: np.ndarray, scale: float = 1.0):
+def measurement_variance(
+    pixel_var: np.ndarray, pixels: np.ndarray, scale: float = 1.0, floor: float = 0.0
+):
     """R_t of z_t: the variance of the per-pixel log ratios over the number
     of independent samples, taken as the fed PATCHES (pixels of one patch
-    share their error). `scale` multiplies it: this estimate leaves out what
-    pixels cannot show -- a bias of the sensor, fed patches that do not
-    represent the frame -- so it is tuned against z_t - s*_t (calibrate_r)."""
+    share their error). This estimate leaves out what pixels cannot show, so
+    two tuned terms correct it: `scale` multiplies it (fed patches that do
+    not represent the frame), and `floor` adds a variance that no number of
+    pixels averages away (an error shared by the whole frame: a sensor bias,
+    a per-frame scale noise)."""
     n = np.maximum(pixels / PATCH_PIXELS, 1.0)
-    return scale * np.maximum(pixel_var, 1e-8) / n
+    return scale * np.maximum(pixel_var, 1e-8) / n + floor
 
 
 def hold(z: np.ndarray) -> np.ndarray:

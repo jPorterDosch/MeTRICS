@@ -41,8 +41,11 @@ class ScaleReadoutHead(nn.Module):
     0 too: sigma = 1, a belief as wide as the scales of a room and a street
     are apart. forward() stays the log scale alone."""
 
-    # log sigma is kept in a range a loss cannot run away in: 0.002 .. 20
-    LOG_SIGMA = (-6.0, 3.0)
+    # log sigma is kept in a range a loss cannot run away in: 1e-4 (a scale
+    # known to 0.01%, well under the 0.3% a fit to the fed depth reaches)
+    # .. 150. The bounds are soft: a hard clamp has no gradient outside its
+    # range, so a sigma driven past a bound would stay there.
+    LOG_SIGMA = (-9.2, 5.0)
 
     def __init__(self, dim_in: int, hidden: int = 256, sigma: bool = False):
         super().__init__()
@@ -58,7 +61,10 @@ class ScaleReadoutHead(nn.Module):
         out = self.net(token.float())
         if self.outputs == 1:
             return out
-        return torch.cat([out[..., :1], out[..., 1:].clamp(*self.LOG_SIGMA)], dim=-1)
+        lo, hi = self.LOG_SIGMA
+        log_sigma = lo + F.softplus(out[..., 1:] - lo)
+        log_sigma = hi - F.softplus(hi - log_sigma)
+        return torch.cat([out[..., :1], log_sigma], dim=-1)
 
     def forward(self, token: torch.Tensor) -> torch.Tensor:
         return self.net(token.float())[..., 0]

@@ -91,6 +91,9 @@ def test_measurement_variance_counts_patches_not_pixels():
         R, [0.01, 0.04]
     )  # 4 patches; under one patch = one sample
     assert SF.measurement_variance(np.array([0.04]), np.array([196]), 3.0)[0] == 0.12
+    # the floor is not divided by the number of patches
+    floored = SF.measurement_variance(np.array([0.04]), np.array([196 * 4]), 1.0, 0.5)
+    assert floored[0] == 0.51
 
 
 def test_scale_measurements_split_a_prediction_into_shape_and_scale():
@@ -167,7 +170,7 @@ def test_evaluate_scores_every_filter_and_tunes_on_other_clips():
     # a belief is also scored under the parameters that suit it as a belief
     tuned = res["filters"]["residual/kalman"]["crps_tuned"]
     assert tuned["calibration"]["crps_mean"] <= cal["crps_mean"] * 1.5
-    assert set(tuned["params"]) == {"q", "r_scale"}
+    assert set(tuned["params"]) == {"q", "r_scale", "r_floor"}
     assert "jump" in res["filters"]["absolute/histogram_median"]["params"]
 
 
