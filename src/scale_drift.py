@@ -431,19 +431,20 @@ def load_curve_model(
 
 
 def curve_depth(
-    curve: Curve, model, views: list[dict], window: int, amp, scale_out=None
+    curve: Curve, model, views: list[dict], window: int, amp, scale_out=None, probe=None
 ) -> np.ndarray:
     """[S, h, w] model-grid depth of one streamed curve: the sliding window
     (with its `+pin` frame never evicted), or OVGGT's cache for an `ovggt:`
     curve; plus the curve's EMA correction if it has one. `scale_out`:
-    eval.streaming_window.stream_depth's (the sliding window only)."""
+    and `probe`: eval.streaming_window.stream_depth's (the sliding window
+    only)."""
     if curve.is_ovggt:
         from eval import ovggt_cache
 
         pred = ovggt_cache.stream_depth(*model, views, amp)
     else:
         anchor = curve.anchor_frame(len(views))
-        pred = stream_depth(model, views, window, amp, scale_out, anchor)
+        pred = stream_depth(model, views, window, amp, scale_out, anchor, probe)
     return pred if curve.ema is None else ema_correct(pred, views, curve.ema)
 
 
@@ -452,6 +453,32 @@ def readout_target(model) -> ScaleTarget:
     running median for a model without one."""
     st = getattr(getattr(model, "cfg", None), "scale_token", None)
     return st.target if st is not None and st.enabled else ScaleTarget.MEDIAN_LOG
+
+
+def carries_belief(model) -> bool:
+    """Does the model carry a belief over ITS OUTPUT's log scale to the next
+    frame: a readout state with a spread (StreamVGGT.scale_belief_head), of a
+    normalised factorised readout? Only there is the readout the log scale of
+    the output (log_gm), so only there is its sigma in the units of z_log and
+    oracle_log that scale_filters_eval probes it in. The sigma of any other
+    readout is about its own training target: it is not probed (nor recorded:
+    run_dropout leaves its readout_log_sigma NaN)."""
+    inner = getattr(model, "model", model)
+    head = getattr(inner, "scale_belief_head", lambda: None)()
+    return head is not None and bool(getattr(inner, "scale_normalised", False))
+
+
+# sigma_probe.csv (run_dropout with --sigma-probe): stream_depth's probe rows
+PROBE_HEADER = [
+    "curve",
+    "clip",
+    "frame",
+    "delta",
+    "fed",
+    "readout_log",
+    "carried_log",
+    "carried_log_sigma",
+]
 
 
 def hold_depth(depth: np.ndarray, mask: np.ndarray, drop: int | None):
@@ -827,6 +854,8 @@ HEADERS = {
         "z_var",
         "z_n",
         "oracle_log",
+        # log sigma of a Gaussian readout (stream_depth); absent before 2026-12-21
+        "readout_log_sigma",
     ],
     "response": ["curve", "perturbation", "clip", "frame", "u", "r", "q", "r_fed"],
     "splice": ["curve", "factor", "pair", "frame", "scale", "median_scaled_absrel"],
@@ -903,8 +932,13 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
     token; depth_cond.scale_token.running_log_scale), whatever depth the
     curve was fed. A curve trained towards ScaleTarget.ORACLE has its own
     prediction's oracle there (scale_measurements' oracle_log, the scale its
-    shape needs on the scored pixels)."""
-    rows = []
+    shape needs on the scored pixels).
+
+    --sigma-probe DELTA ...: the sigma intervention on every curve that
+    carries a belief over its output's scale (carries_belief), on each frame its schedule
+    feeds after the first (stream_depth's `probe`), written to
+    <out>/sigma_probe.csv (PROBE_HEADER)."""
+    rows, probed = [], []
     for n, seq in enumerate(seqs):
         gt, views, scored, _, box = _clip(seq, spec, bench, device)
         scenes = {}  # readout target -> [S], on the views before any dropout
@@ -931,9 +965,23 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
             elif curve.is_cache_arm:  # RGB only: nothing to withhold
                 pred_gt = cache_arm_depth(model, seq, spec, gt.shape[1:])
             else:
+                fed = curve.fed_mask(len(gt))
                 if curve.takes_depth:
-                    withhold_frames(curve_views, curve.fed_mask(len(gt)))
-                pred = curve_depth(curve, model, curve_views, args.window, amp, held)
+                    withhold_frames(curve_views, fed)
+                probe = None
+                if args.sigma_probe and curve.takes_depth and carries_belief(model):
+                    blank = [dict(v) for v in curve_views]
+                    withhold_frames(blank, np.zeros(len(gt), bool))
+                    probe = {
+                        "frames": set(np.flatnonzero(fed)[1:].tolist()),
+                        "deltas": tuple(args.sigma_probe),
+                        "blank": blank,
+                    }
+                pred = curve_depth(
+                    curve, model, curve_views, args.window, amp, held, probe
+                )
+                if probe is not None:
+                    probed += [(curve.label, seq.name, *row) for row in probe["rows"]]
                 pred_gt = model_to_gt(pred, gt.shape[1:], box)
                 measured = scale_measurements(pred, pred_gt, gt, scored, curve_views)
                 if oracle:
@@ -952,6 +1000,13 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
             absrel, d1 = frame_accuracy(pred_gt, gt, scored)
             nan = np.full(len(s), np.nan)
             readout = held.get("readout_log", nan)
+            # only a normalised readout is the log scale of the output: the
+            # sigma of any other is about its own training target, not a
+            # belief scale_filters_eval can score against oracle_log
+            inner = getattr(model, "model", model)
+            log_sigma = nan
+            if getattr(inner, "scale_normalised", False):
+                log_sigma = held.get("readout_log_sigma", nan)
             norm = held.get("token_norm", nan)
             rows += [
                 (
@@ -969,11 +1024,17 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                     fed_share[i],
                     corrupted[i],
                     *(measured[name][i] for name in MEASUREMENTS),
+                    log_sigma[i],
                 )
                 for i in range(len(s))
             ]
         print(f"[dropout] clip {n + 1}/{len(seqs)} {seq.name}", flush=True)
         del views
+    if probed:
+        with open(args.out / "sigma_probe.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(PROBE_HEADER)
+            w.writerows(probed)
     return rows
 
 
@@ -2149,6 +2210,16 @@ def main() -> None:
         type=float,
         default=DENSITY,
         help="share of pixels in every clip's sparse-depth draw (spatial sparsity)",
+    )
+    ap.add_argument(
+        "--sigma-probe",
+        type=float,
+        nargs="*",
+        default=[],
+        metavar="DELTA",
+        help="dropout: the sigma intervention on the curves that carry a "
+        "Gaussian belief -- on each fed frame, rerun it with DELTA added to "
+        "the carried log sigma, with and without its depth (sigma_probe.csv)",
     )
     ap.add_argument(
         "--noise",

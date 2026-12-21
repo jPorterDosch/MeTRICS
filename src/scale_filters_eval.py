@@ -29,6 +29,7 @@ Writes <out>/filters.json and <out>/filters_retention.png.
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import json
 import math
@@ -47,8 +48,9 @@ ALPHAS = (0.5, 0.7, 0.8, 0.9, 0.95)
 QS = tuple(10.0**e for e in np.arange(-6.0, -1.9, 0.5))  # per-frame variance of s
 R_SCALES = (1.0, 3.0, 10.0, 30.0, 100.0)
 # variance of z_t that its pixels do not show (measurement_variance); 0.01 is
-# a 10% error of the whole frame
-R_FLOORS = (0.0, 1e-4, 1e-3, 3e-3, 1e-2, 3e-2)
+# a 10% error of the whole frame. Up to 0.1: with a 10% frame noise the
+# beliefs tuned by CRPS chose 0.03 when it was the largest offered.
+R_FLOORS = (0.0, 1e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1)
 JUMPS = (0.0, 0.01)
 # bins of the histogram filter: 0.01 wide on a correction, 0.02 on a scale.
 # A belief left without depth spreads until it fills the bins, and its mean
@@ -132,23 +134,50 @@ def after_first_fed(err: np.ndarray, fed: np.ndarray) -> float:
     return float(np.nanmedian(values)) if np.isfinite(values).any() else math.inf
 
 
+# the grid search over worker processes (--workers; None: in this one). The
+# scores come back in the grid's order, so the choice is the same either way.
+POOL = None
+
+
+def _scores(score, kind, mode, *rest) -> list[float]:
+    """score(kind, mode, params, *rest) of every parameter set of the grid."""
+    job = functools.partial(_score_one, score, kind, mode, rest)
+    if POOL is None or len(GRIDS[kind]) == 1:
+        return [job(p) for p in GRIDS[kind]]
+    return POOL.map(job, GRIDS[kind], chunksize=4)
+
+
+def _least(scores: list[float]) -> int:
+    """Index of the least score, the first on a tie; a NaN never wins."""
+    return int(np.argmin(np.nan_to_num(np.array(scores, float), nan=np.inf)))
+
+
+def _score_one(score, kind, mode, rest, params) -> float:
+    return score(kind, mode, params, *rest)
+
+
+def _point_score(kind, mode, params, clips, fed) -> float:
+    return after_first_fed(errors(kind, mode, params, clips), fed)
+
+
+def _crps_score(kind, mode, params, clips) -> float:
+    cal = calibration(kind, mode, params, clips)
+    return math.inf if cal is None else cal["crps_mean"]
+
+
 def tune(kind, mode, clips, fed) -> dict:
-    """The grid's parameters with the least after_first_fed error."""
-    return min(
-        GRIDS[kind], key=lambda p: after_first_fed(errors(kind, mode, p, clips), fed)
-    )
+    """The grid's parameters with the least after_first_fed error (the first
+    of them, on a tie)."""
+    scores = _scores(_point_score, kind, mode, clips, fed)
+    return GRIDS[kind][_least(scores)]
 
 
 def tune_crps(kind, mode, clips) -> dict:
     """The grid's parameters with the least mean CRPS of the belief. The
     point error does not say how wide a belief should be (many q and R give
     the same mean), so a belief is scored as a distribution under these."""
-
-    def crps(p):
-        cal = calibration(kind, mode, p, clips)
-        return math.inf if cal is None else cal["crps_mean"]
-
-    return min(GRIDS[kind], key=crps)
+    scores = _scores(_crps_score, kind, mode, clips)
+    return GRIDS[kind][_least(scores)]
 
 
 def calibration(kind, mode, params, clips) -> dict | None:
@@ -213,6 +242,137 @@ def r_check(clips) -> dict:
     }
 
 
+def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
+    """The model's own Gaussian belief (mean: the scale of its output, m_t;
+    sigma: its readout's, clip["sigma"]) scored as the filters' beliefs are
+    (calibration), with its sigma against the frames since the last metric
+    observation. None for a model without a sigma. Nothing is tuned here: the
+    belief is what training made it."""
+    nll, crps, inside = [], [], []
+    for c in clips:
+        ok = np.isfinite(c["oracle"]) & np.isfinite(c["sigma"]) & np.isfinite(c["m"])
+        for mu, sigma, target in zip(c["m"][ok], c["sigma"][ok], c["oracle"][ok]):
+            nll.append(SB.gaussian_nll(mu, sigma, target))
+            crps.append(SB.gaussian_crps(mu, sigma, target))
+            low, high = SB.gaussian_interval(mu, sigma, LEVEL)
+            inside.append(low <= target <= high)
+    if not nll:
+        return None
+    return {
+        "calibration": {
+            "nll_median": float(np.median(nll)),
+            "nll_infinite": float(np.mean(~np.isfinite(nll))),
+            "crps_mean": float(np.mean(crps)),
+            f"coverage_{int(LEVEL * 100)}": float(np.mean(inside)),
+            "frames": len(nll),
+        },
+        "sigma_since_fed": SB.retention(np.stack([c["sigma"] for c in clips]), fed),
+    }
+
+
+def sigma_gain(
+    probe: list[dict], clips: dict, params: dict | None = None, draws: int = 1000
+) -> dict | None:
+    """The sigma intervention (scale_drift --sigma-probe) of one curve: the
+    gain the model gives a measurement, against what was added to the log
+    sigma it carried.
+
+    A probed frame was run with its depth (readout a) and without (readout
+    b), everything else the same. The measurement asked for the scale z_t
+    (the fed pixels' scale of the shape, per_frame.csv's z_log): it asked the
+    model to move by z_t - b, and the model moved by a - b. The gain K is the
+    least-squares slope of the second on the first over every probed frame,
+
+        K = sum (a - b)(z - b) / sum (z - b)^2,
+
+    so a frame whose measurement agrees with the model (nothing to take a
+    share of) weighs nothing, without a threshold. A Kalman filter's gain is
+    P / (P + R), rising with the prior variance P. A model that USES its
+    sigma shows a K rising with delta; one that only reports a sigma shows a
+    flat K.
+
+    `probe`: sigma_probe.csv's rows of the curve as dicts; `clips`: {clip
+    name: its scale_filters clip}. Returns per delta K with its 95% interval
+    over clips (`draws` resamples of the clips) and the Kalman gain of the
+    same frames, pooled with the same weights (z - b)^2; plus `rising`, the share of the resamples whose K at the
+    largest delta is above that at the smallest.
+
+    The Kalman gain is that of the filter the curve's beliefs are compared
+    with: `params` are its tuned q, r_scale and r_floor (evaluate's CRPS-tuned
+    absolute Kalman filter). R_t is measurement_variance under them -- the
+    raw pixel variance alone is far too sure of a measurement (r_check), and
+    its gain would sit at 1 whatever the sigma -- and the prior is the
+    carried belief after one step of the walk,
+    P = exp(2 (carried log sigma + delta)) + q."""
+    params = params or {}
+    points: dict = {}
+    for row in probe:
+        key = (row["clip"], row["frame"], row["delta"])
+        points.setdefault(key, {})[int(row["fed"])] = row
+    # per delta, per clip: [frames, 3] of (a - b, z - b, the Kalman gain)
+    moves: dict = {}
+    for (clip, frame, delta), pair in points.items():
+        if set(pair) != {0, 1} or clip not in clips:
+            continue
+        c = clips[clip]
+        z, prior = c["z"][frame], pair[0]["readout_log"]
+        if not np.isfinite(z):
+            continue
+        P = math.exp(2.0 * (pair[1]["carried_log_sigma"] + delta))
+        P += params.get("q", 0.0)
+        R = float(
+            SF.measurement_variance(
+                c["z_var"][frame],
+                c["z_n"][frame],
+                params.get("r_scale", 1.0),
+                params.get("r_floor", 0.0),
+            )
+        )
+        row = (pair[1]["readout_log"] - prior, z - prior, P / (P + R))
+        moves.setdefault(delta, {}).setdefault(clip, []).append(row)
+    deltas = sorted(moves)
+    names = sorted({name for d in deltas for name in moves[d]})
+
+    def slope(delta, chosen) -> float:
+        rows = np.concatenate([moves[delta][n] for n in chosen if n in moves[delta]])
+        asked = float((rows[:, 1] ** 2).sum())
+        return float((rows[:, 0] * rows[:, 1]).sum()) / asked if asked > 0 else math.nan
+
+    if not deltas or not all(np.isfinite(slope(d, names)) for d in deltas):
+        return None
+    rng = np.random.default_rng(0)
+    resampled = np.array(
+        [
+            [slope(d, chosen) for d in deltas]
+            for chosen in rng.choice(names, size=(draws, len(names)))
+        ]
+    )
+    low, high = np.nanpercentile(resampled, [2.5, 97.5], axis=0)
+    out = {
+        "deltas": deltas,
+        "clips": len(names),
+        "gain": [],
+        "kalman_gain": [],
+        "kalman_params": params,
+    }
+    for i, d in enumerate(deltas):
+        rows = np.concatenate(list(moves[d].values()))
+        asked = rows[:, 1] ** 2
+        out["gain"].append(
+            {
+                "gain": slope(d, names),
+                "ci_low": float(low[i]),
+                "ci_high": float(high[i]),
+                "frames": len(rows),
+            }
+        )
+        # the slope the filter's own moves K_t (z_t - b) would have given:
+        # the same weights as the model's, so the two levels compare
+        out["kalman_gain"].append(float((rows[:, 2] * asked).sum() / asked.sum()))
+    out["rising"] = float(np.mean(resampled[:, -1] > resampled[:, 0]))
+    return out
+
+
 def evaluate(clips: list[dict], fed: np.ndarray, tune_clips: int) -> dict:
     """Every filter in both modes on one curve's clips: tuned on the last
     `tune_clips`, reported on the others."""
@@ -231,6 +391,8 @@ def evaluate(clips: list[dict], fed: np.ndarray, tune_clips: int) -> dict:
         "clips_tuned": len(tuning),
         "r_check": r_check(report),
         "model": scored(model),
+        # the model's own belief, on the clips the filters are reported on
+        "model_belief": model_belief(report, fed),
         "filters": {},
     }
     for mode, kind in itertools.product(("absolute", "residual"), GRIDS):
@@ -314,8 +476,13 @@ def load(run: Path) -> tuple[dict, dict]:
                 "z_var": v["z_var"],
                 "z_n": np.nan_to_num(v["z_n"]),
                 "oracle": v["oracle_log"],
+                # sigma of a Gaussian readout; NaN without one, or before the column
+                "sigma": np.exp(
+                    v.get("readout_log_sigma", np.full(len(v["z_n"]), np.nan))
+                ),
+                "name": name,
             }
-            for (label, _), v in series.items()
+            for (label, name), v in series.items()
             if label == curve.label
         ]
         # a curve that takes no depth (a raw base model) was never withheld
@@ -330,6 +497,22 @@ def load(run: Path) -> tuple[dict, dict]:
     return summary, curves
 
 
+def load_probe(run: Path) -> dict:
+    """{curve label: sigma_probe.csv's rows as dicts}; {} for a run without
+    the sigma intervention."""
+    import scale_drift as SD
+
+    path = run / "sigma_probe.csv"
+    if not path.exists():
+        return {}
+    header, rows = SD.read_rows(path)
+    out: dict = {}
+    for row in rows:
+        record = dict(zip(header, row, strict=True))
+        out.setdefault(record["curve"], []).append(record)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--run", type=Path, required=True)
@@ -337,16 +520,33 @@ def main() -> None:
     ap.add_argument(
         "--tune-clips", type=int, default=0, help="clips to tune on (default: half)"
     )
+    ap.add_argument(
+        "--workers", type=int, default=1, help="processes of the grid search"
+    )
     args = ap.parse_args()
+    if args.workers > 1:
+        import multiprocessing
+
+        global POOL
+        POOL = multiprocessing.get_context("fork").Pool(args.workers)
     summary, curves = load(args.run)
     if not curves:
         raise ValueError(f"{args.run}: no curve that withholds depth has measurements")
     results = {}
+    probes = load_probe(args.run)
     for label, (clips, fed) in curves.items():
         n = args.tune_clips or len(clips) // 2
         if not 0 < n < len(clips):
             raise ValueError(f"--tune-clips {n}: {label} has {len(clips)} clips")
         results[label] = evaluate(clips, fed, n)
+        if label in probes:
+            # every clip: nothing of the intervention is tuned
+            kalman = results[label]["filters"]["absolute/kalman"]
+            results[label]["sigma_gain"] = sigma_gain(
+                probes[label],
+                {c["name"]: c for c in clips},
+                kalman["crps_tuned"]["params"],
+            )
         print(f"[filters] {label}", flush=True)
     args.out.mkdir(parents=True, exist_ok=True)
     plot(results, summary["window"], args.out)

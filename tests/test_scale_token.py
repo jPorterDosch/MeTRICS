@@ -952,3 +952,50 @@ def test_gaussian_belief_is_carried_as_mean_and_log_sigma(monkeypatch):
         ScaleTokenCfg(
             enabled=True, readout=ScaleReadout.NONE, readout_weight=0, sigma=True
         ).validate()
+
+
+# --- scale belief, chunk 4b: the belief in the evaluation's streaming loop ---
+@torch.no_grad()
+def test_stream_depth_records_sigma_and_probes_without_touching_the_stream():
+    m = tiny(
+        scale_token=True,
+        recurrent=True,
+        readout=True,
+        factorised=True,
+        normalised=True,
+        carry_readout=True,
+        sigma=True,
+    )
+    m.aggregator.scale_carry.proj.weight.normal_(std=0.5)
+    m.scale_head.net[-1].weight.normal_(std=0.1)
+    fs = frames(S=5)
+    plain = {}
+    ref = stream_depth(m, fs, window=2, amp=False, scale_out=plain)
+    assert np.isfinite(plain["readout_log_sigma"]).all()
+    held = {}
+    probe = {"frames": {0, 2, 4}, "deltas": (-1.0, 0.0, 1.0), "blank": fs}
+    got = stream_depth(m, fs, window=2, amp=False, scale_out=held, probe=probe)
+    # the probe runs beside the stream: its output, cache and state are as before
+    np.testing.assert_array_equal(got, ref)
+    np.testing.assert_array_equal(held["readout_log"], plain["readout_log"])
+    # frame 0 carries nothing in, so it is not probed; 2 and 4: 3 deltas x fed/blank
+    rows = probe["rows"]
+    assert sorted({r[0] for r in rows}) == [2, 4] and len(rows) == 12
+    for frame, delta, fed, readout, carried, carried_sigma in rows:
+        assert carried == pytest.approx(plain["readout_log"][frame - 1], rel=1e-5)
+        assert carried_sigma == pytest.approx(
+            plain["readout_log_sigma"][frame - 1], rel=1e-5, abs=1e-6
+        )
+        if delta == 0.0:  # the unedited state: the stream's own frame
+            assert readout == pytest.approx(plain["readout_log"][frame], rel=1e-5)
+    # the carried sigma reaches the frame: another delta, another readout
+    by = {(r[0], r[1], r[2]): r[3] for r in rows}
+    assert by[(2, 1.0, 1)] != by[(2, -1.0, 1)]
+
+
+@torch.no_grad()
+def test_probe_needs_a_carried_belief():
+    m = tiny(scale_token=True, recurrent=True, readout=True, factorised=True)
+    probe = {"frames": {1}, "deltas": (0.0,), "blank": frames(S=2)}
+    with pytest.raises(ValueError, match="no belief with a spread"):
+        stream_depth(m, frames(S=2), window=2, amp=False, probe=probe)

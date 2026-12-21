@@ -69,6 +69,22 @@ class ScaleReadoutHead(nn.Module):
     def forward(self, token: torch.Tensor) -> torch.Tensor:
         return self.net(token.float())[..., 0]
 
+    def log_sigma(self, state: torch.Tensor) -> Optional[torch.Tensor]:
+        """[...] log sigma of a belief() `state`; None for a head whose state
+        is the log scale alone. The one place that knows where the spread of
+        the belief sits in the state: callers ask, they do not index."""
+        return state[..., 1] if self.outputs == 2 else None
+
+    def widen(self, state: torch.Tensor, delta: float) -> Optional[torch.Tensor]:
+        """A copy of a belief() `state` with `delta` added to its log sigma
+        (the same mean, less or more sure of it); None for a head whose state
+        has no spread to change."""
+        if self.outputs != 2:
+            return None
+        out = state.clone()
+        out[..., 1] += delta
+        return out
+
 
 class RayDirectionHead(nn.Module):
     """[..., P, 2C] last-layer patch tokens -> [..., P, 3] unit ray direction
@@ -188,6 +204,16 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             with torch.autocast(token.device.type, enabled=False):
                 return self.scale_head.belief(token.float())
         return token
+
+    def scale_belief_head(self) -> Optional["ScaleReadoutHead"]:
+        """The readout head, if what it says is the state carried to the next
+        frame AND that state is a belief with a spread (scale_carry_readout
+        with a sigma); None otherwise. Its log_sigma(state) / widen(state,
+        delta) read and change the carried belief."""
+        head = getattr(self, "scale_head", None)
+        if head is None or not getattr(self, "scale_carry_readout", False):
+            return None
+        return head if head.outputs > 1 else None
 
     def normalise_shape(self, depth: torch.Tensor) -> torch.Tensor:
         """depth [B, S, H, W, 1] over its geometric mean per frame: a shape

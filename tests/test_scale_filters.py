@@ -5,6 +5,7 @@ import os
 import sys
 
 import numpy as np
+import pytest
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -140,6 +141,7 @@ def _clips(n=12, S=60, bias=0.15, seed=0):
                 "z_var": np.where(fed, 0.01**2 * 4, NAN),
                 "z_n": np.where(fed, 196.0 * 4, 0.0),
                 "oracle": oracle,
+                "sigma": np.full(S, NAN),
             }
         )
     return clips, fed
@@ -183,3 +185,127 @@ def test_histogram_walk_spreads_by_q_below_a_bin_width():
         probs = SF.histogram(z, np.full(41, 1e-4), q, edges, jump=0.0, outlier=0.0)
         var = (probs * centres**2).sum(1) - (probs * centres).sum(1) ** 2
         np.testing.assert_allclose((var[40] - var[0]) / 40, q, rtol=0.05)
+
+
+# --- chunk 4b: the model's own belief, and the sigma intervention ---
+def test_model_belief_is_scored_like_a_filter_belief():
+    clips, fed = _clips()
+    assert FE.evaluate(clips, fed, tune_clips=4)["model_belief"] is None  # no sigma
+    # a sigma that is the model's real error: small with depth, `bias` without
+    for c in clips:
+        c["sigma"] = np.where(fed, 0.005, 0.15)
+    honest = FE.model_belief(clips, fed)
+    cal = honest["calibration"]
+    assert cal["frames"] == 12 * 60 and 0.5 < cal["coverage_90"] <= 1.0
+    since = honest["sigma_since_fed"]
+    assert since["median"][since["gap"].index(0)] == 0.005
+    assert since["median"][since["gap"].index(5)] == 0.15
+    # one sigma for every frame, sure of itself where the model is 0.15 off
+    for c in clips:
+        c["sigma"] = np.full(60, 0.005)
+    blind = FE.model_belief(clips, fed)["calibration"]
+    assert blind["coverage_90"] < cal["coverage_90"]
+    assert blind["crps_mean"] > cal["crps_mean"]
+
+
+def _probe(gain_of, deltas=(-1.0, 0.0, 1.0), clips=("a", "b", "c"), prior=1.0):
+    """sigma_probe.csv rows of a model whose gain at `delta` is gain_of(delta),
+    its measurements at other distances from the prior on every frame."""
+    rows, held = [], {}
+    for n, name in enumerate(clips):
+        z = (
+            prior
+            + np.array([0.3, -0.2, 0.0, 0.1, 0.05, 0.4])[np.arange(12) % 6]
+            + 0.01 * n
+        )
+        z[7] = prior  # a measurement that agrees with the model
+        for frame in (5, 7, 9):
+            for delta in deltas:
+                for fed in (0, 1):
+                    readout = prior + fed * gain_of(delta) * (z[frame] - prior)
+                    rows.append(
+                        {
+                            "clip": name,
+                            "frame": frame,
+                            "delta": delta,
+                            "fed": float(fed),
+                            "readout_log": readout,
+                            "carried_log": prior,
+                            "carried_log_sigma": math.log(0.02),
+                        }
+                    )
+        held[name] = {
+            "z": z,
+            "z_var": np.full(12, 0.02**2 * 4),
+            "z_n": np.full(12, 196.0 * 4),
+        }
+    return rows, held
+
+
+def test_sigma_gain_recovers_the_gain_and_whether_it_follows_sigma():
+    # a Kalman filter: K = P / (P + R), P the carried variance times e^(2 delta)
+    R = 0.02**2
+
+    def kalman(delta):
+        P = 0.02**2 * math.exp(2 * delta)
+        return P / (P + R)
+
+    out = FE.sigma_gain(*_probe(kalman), draws=50)
+    assert out["deltas"] == [-1.0, 0.0, 1.0] and out["clips"] == 3
+    got = [g["gain"] for g in out["gain"]]
+    np.testing.assert_allclose(got, [kalman(d) for d in out["deltas"]], rtol=1e-9)
+    np.testing.assert_allclose(got, out["kalman_gain"], rtol=1e-9)
+    assert abs(got[1] - 0.5) < 1e-9 and out["rising"] == 1.0
+    # the frame whose measurement agrees with the model is counted, and weighs nothing
+    assert out["gain"][0]["frames"] == 9
+    assert out["gain"][0]["ci_low"] <= got[0] <= out["gain"][0]["ci_high"]
+    # the reference is the TUNED filter: a wider R and a walk change its gain
+    tuned = {"q": 1e-4, "r_scale": 2.0, "r_floor": 1e-3}
+    ref = FE.sigma_gain(*_probe(kalman), tuned, draws=10)
+    P0 = 0.02**2 + 1e-4
+    assert ref["kalman_gain"][1] == pytest.approx(P0 / (P0 + 2.0 * R + 1e-3))
+    assert [g["gain"] for g in ref["gain"]] == got and ref["kalman_params"] == tuned
+    # frames of unequal R: the reference is pooled as the model's gain is,
+    # by what each measurement asked for
+    rows, held = _probe(kalman, clips=("a",))
+    held["a"]["z_n"][5] = 196.0  # frame 5: a quarter of the patches, R x 4
+    mixed = FE.sigma_gain(rows, held, draws=10)
+    asked = (held["a"]["z"][[5, 7, 9]] - 1.0) ** 2
+    P = 0.02**2
+    gains = np.array([P / (P + 4 * R), P / (P + R), P / (P + R)])
+    assert mixed["kalman_gain"][1] == pytest.approx((gains * asked).sum() / asked.sum())
+    # a model that reports a sigma and does not use it: the same gain at every delta
+    flat = FE.sigma_gain(*_probe(lambda delta: 0.4), draws=50)
+    np.testing.assert_allclose([g["gain"] for g in flat["gain"]], 0.4)
+    assert flat["rising"] == 0.0
+
+
+def test_sigma_gain_needs_a_measurement_that_asks_for_a_move():
+    rows, held = _probe(lambda d: 0.5, clips=("a",))
+    for c in held.values():
+        c["z"][:] = 1.0  # every measurement on the prior: no slope to fit
+    assert FE.sigma_gain(rows, held, draws=10) is None
+
+
+def test_grid_search_over_workers_chooses_what_one_process_does(monkeypatch):
+    import multiprocessing
+
+    clips, fed = _clips(n=4, S=40)
+    grid = [
+        {"q": q, "r_scale": 1.0, "r_floor": f}
+        for q in (1e-5, 1e-3)
+        for f in (0.0, 1e-3)
+    ]
+    monkeypatch.setitem(FE.GRIDS, "kalman", grid)
+    alone = (
+        FE.tune("kalman", "absolute", clips, fed),
+        FE.tune_crps("kalman", "residual", clips),
+    )
+    with multiprocessing.get_context("fork").Pool(2) as pool:
+        monkeypatch.setattr(FE, "POOL", pool)
+        shared = (
+            FE.tune("kalman", "absolute", clips, fed),
+            FE.tune_crps("kalman", "residual", clips),
+        )
+    assert shared == alone
+    assert FE._least([math.nan, 2.0, 1.0, 1.0]) == 2
