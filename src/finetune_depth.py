@@ -1028,7 +1028,11 @@ def train_loop(
                         log_sigma = torch.stack(
                             [p["scale_log_sigma"] for p in result["pred"]]
                         )
-                        details["scale_sigma_mean"] = log_sigma.detach().exp().mean()
+                        sigma = log_sigma.detach().exp()
+                        details["scale_sigma_mean"] = sigma.mean()
+                        # against the head's lower bound (ScaleReadoutHead
+                        # .LOG_SIGMA, 1e-4): a sigma resting on it is not a belief
+                        details["scale_sigma_min"] = sigma.min()
                 if mcfg.ray_head.enabled:
                     rays = ray_direction_loss(
                         result["pred"], result["views"], unwrapped_model.patch_size
