@@ -156,12 +156,29 @@ def _readout_and_target(
     return s, target.to(device=s.device, dtype=s.dtype)
 
 
+def two_hot(target: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
+    """[N] targets -> [N, K] weights over the evenly spaced bin `centers`:
+    each target's mass on its two nearest centres, split linearly, so the
+    weighted mean of the centres is the target itself (a target outside the
+    centres goes to the nearest end)."""
+    K = centers.numel()
+    width = (centers[-1] - centers[0]) / (K - 1)
+    pos = ((target - centers[0]) / width).clamp(0, K - 1)
+    low = pos.floor().clamp(max=K - 2).long()
+    high_w = pos - low
+    out = torch.zeros(target.numel(), K, dtype=target.dtype, device=target.device)
+    out.scatter_(1, low[:, None], (1 - high_w)[:, None])
+    out.scatter_add_(1, low[:, None] + 1, high_w[:, None])
+    return out
+
+
 def scale_readout_loss(
     preds: list[dict],
     views: list[dict],
     target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
     first_frame: int = 0,
     nll: bool = False,
+    centers: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mean |readout_t - target_t| over the frames and clips with a target
     (zero loss if none has one). `nll` (ScaleTokenCfg.sigma): the mean
@@ -170,6 +187,15 @@ def scale_readout_loss(
     when the belief is the distribution of the target given what the model
     saw; it can be negative.
 
+    `centers` (ScaleTokenCfg.bins; the head's [K] bin centres): the readout
+    is a histogram, and the loss the cross entropy between the target's
+    two_hot weights and the histogram (preds' scale_log_probs). It is least
+    when the histogram is the distribution of the target given what the model
+    saw, each target spread over its two nearest centres -- and that
+    histogram's mean is the mean of the target exactly, so the point readout
+    is not rounded to a bin. At least 0; 0.69 for a target halfway between
+    two centres that the histogram has exactly.
+
     `views` is always the whole clip, from its frame 0. `preds` may cover only
     part of it (one chunk, train.bptt_chunk): the frames first_frame,
     first_frame + 1, ... The whole clip is needed either way, because frame
@@ -177,6 +203,12 @@ def scale_readout_loss(
     targets depend on the frames before the chunk."""
     s, target = _readout_and_target(preds, views, target, first_frame)
     keep = torch.isfinite(target)
+    if centers is not None:
+        logp = torch.stack([p["scale_log_probs"] for p in preds], dim=1)
+        if not keep.any():
+            return logp.sum() * 0.0
+        weights = two_hot(target[keep].float(), centers.to(logp))
+        return -(weights * logp[keep]).sum(-1).mean()
     if not nll:
         if not keep.any():
             return s.sum() * 0.0

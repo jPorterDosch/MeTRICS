@@ -551,6 +551,13 @@ class ScaleTokenCfg:
     # target (scale_token.scale_readout_loss) in place of the L1. The output
     # still uses the mean. With carry=readout the state is (mean, log sigma).
     sigma: bool = False
+    # K > 0: the readout is a histogram belief over the log scale instead, K
+    # fixed bins evenly spaced over ScaleReadoutHead.LOG_SCALE (log scale -4
+    # .. 4). The readout loss is the cross entropy against the target spread
+    # over its two nearest bin centres (scale_token.scale_readout_loss); the
+    # output uses the histogram's mean. With carry=readout the state is the K
+    # probabilities. Not with `sigma`.
+    bins: int = 0
 
     def validate(self) -> None:
         self.readout = ScaleReadout(self.readout)
@@ -585,6 +592,19 @@ class ScaleTokenCfg:
             raise ValueError(
                 "scale_token.sigma needs a readout with a weighted loss: only "
                 "the likelihood trains a sigma"
+            )
+        if self.bins < 0 or self.bins == 1:
+            raise ValueError(f"scale_token.bins must be 0 or at least 2, got {self.bins}")
+        if self.bins and self.sigma:
+            raise ValueError(
+                "scale_token.bins and scale_token.sigma are two beliefs: set one"
+            )
+        if self.bins and (
+            self.readout is ScaleReadout.NONE or self.readout_weight == 0
+        ):
+            raise ValueError(
+                "scale_token.bins needs a readout with a weighted loss: only "
+                "the cross entropy trains a histogram"
             )
         if self.normalise and self.readout is not ScaleReadout.FACTORISED:
             raise ValueError("scale_token.normalise needs readout=factorised")

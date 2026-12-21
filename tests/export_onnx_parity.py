@@ -837,14 +837,17 @@ def check_no_inverse_rotation(model, seed: int) -> None:
     )
 
 
-def build_tiny_scale_token_model(belief: bool = False, sigma: bool = False):
+def build_tiny_scale_token_model(
+    belief: bool = False, sigma: bool = False, bins: int = 0
+):
     """build_tiny_model's architecture with a recurrent scale token and a
     factorised readout, every scale module forced away from its zero init
     (zero-init carry and readout are no-ops, and the graph would match eager
     whether or not it carried them). `belief`: the scale-belief arms' model,
     its shape normalised and the token carrying only its readout
     (ScaleTokenCfg.normalise, carry=readout); `sigma`: its readout a Gaussian
-    belief, the state its mean and log sigma (ScaleTokenCfg.sigma)."""
+    belief, the state its mean and log sigma (ScaleTokenCfg.sigma); `bins`: a
+    histogram belief, the state its probabilities (ScaleTokenCfg.bins)."""
     torch.manual_seed(MODEL_SEED)
     model = build_tiny_model()
     agg = model.aggregator
@@ -858,7 +861,7 @@ def build_tiny_scale_token_model(belief: bool = False, sigma: bool = False):
         patch_embed="conv",
         scale_token=True,
         scale_recurrent=True,
-        scale_carry_dim=(2 if sigma else 1) if belief else None,
+        scale_carry_dim=(bins or (2 if sigma else 1)) if belief else None,
     )
     tiny.load_state_dict(agg.state_dict(), strict=False)
     g = torch.Generator().manual_seed(MODEL_SEED + 1)
@@ -870,7 +873,7 @@ def build_tiny_scale_token_model(belief: bool = False, sigma: bool = False):
         for p in tiny.scale_carry.parameters():
             p.copy_(0.05 * torch.randn(p.shape, generator=g))
     model.aggregator = tiny
-    model.scale_head = ScaleReadoutHead(128, hidden=16, sigma=sigma)
+    model.scale_head = ScaleReadoutHead(128, hidden=16, sigma=sigma, bins=bins)
     with torch.no_grad():
         model.scale_head.net[-1].weight.copy_(
             0.1 * torch.randn(model.scale_head.net[-1].weight.shape, generator=g)
@@ -892,15 +895,22 @@ def check_scale_token_export(args) -> None:
     only the wrapper."""
     from eval.streaming_window import stream_depth
 
-    for belief, sigma in ((False, False), (True, False), (True, True)):
-        _check_scale_token_export(args, belief, sigma, stream_depth)
+    for belief, sigma, bins in (
+        (False, False, 0),
+        (True, False, 0),
+        (True, True, 0),
+        (True, False, 16),
+    ):
+        _check_scale_token_export(args, belief, sigma, stream_depth, bins)
 
 
-def _check_scale_token_export(args, belief: bool, sigma: bool, stream_depth) -> None:
+def _check_scale_token_export(
+    args, belief: bool, sigma: bool, stream_depth, bins: int = 0
+) -> None:
     """One model of check_scale_token_export: the free token, or the
-    scale-belief one (normalised shape, a state of one number, or of two for
-    a Gaussian belief)."""
-    model = build_tiny_scale_token_model(belief, sigma)
+    scale-belief one (normalised shape, a state of one number, of two for a
+    Gaussian belief, or of `bins` for a histogram)."""
+    model = build_tiny_scale_token_model(belief, sigma, bins)
     h, w = SMOKE_HW
     wrapper = StreamingDepthExport(model, image_hw=(h, w), window=3)
     if (
@@ -928,11 +938,11 @@ def _check_scale_token_export(args, belief: bool, sigma: bool, stream_depth) -> 
         probe_frame0(step, wrapper, ns)
         validate_rollout(step, wrapper, ns, n_frames=6)
     state = wrapper.empty_cache()[-1].shape
-    if state != ((1, 2 if sigma else 1) if belief else (1, 128)):
+    if state != ((1, bins or (2 if sigma else 1)) if belief else (1, 128)):
         raise AssertionError(f"scale state shape {tuple(state)} (belief={belief})")
     print(
         f"[export-smoke] scale token{' (normalised, readout carry)' if belief else ''}"
-        f"{' (Gaussian)' if sigma else ''}: "
+        f"{' (Gaussian)' if sigma else ''}{f' (histogram, {bins} bins)' if bins else ''}: "
         "OK (51 in / 51 out, carry gated off at "
         f"frame 0, rollout past the window; wrapper vs stream_depth {diff:.1e})"
     )

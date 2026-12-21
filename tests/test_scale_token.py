@@ -32,6 +32,7 @@ from streamvggt.depth_cond.config import (
 )
 from streamvggt.depth_cond.model import MetricStreamVGGT
 from streamvggt.depth_cond.scale_token import (
+    two_hot,
     _fed_frames,
     oracle_log_scale,
     scale_temporal_loss,
@@ -63,6 +64,7 @@ def tiny(
     normalised=False,
     carry_readout=False,
     sigma=False,
+    bins=0,
 ):
     """StreamVGGT's structure at toy width (24 blocks: the DPT heads read
     layers 4 / 11 / 17 / 23). Special tokens forced apart: at their 1e-6 init
@@ -80,14 +82,16 @@ def tiny(
         patch_embed="conv",
         scale_token=scale_token,
         scale_recurrent=recurrent,
-        scale_carry_dim=(2 if sigma else 1) if carry_readout else None,
+        scale_carry_dim=(bins or (2 if sigma else 1)) if carry_readout else None,
     )
     dpt = dict(features=16, out_channels=[16, 16, 16, 16], conf_activation="expp1")
     m.depth_head = DPTHead(dim_in=2 * DIM, output_dim=2, activation="exp", **dpt)
     m.point_head = DPTHead(dim_in=2 * DIM, output_dim=4, activation="inv_log", **dpt)
     m.camera_head = CameraHead(dim_in=2 * DIM, trunk_depth=1, num_heads=2)
     m.track_head = None
-    m.scale_head = ScaleReadoutHead(2 * DIM, hidden=8, sigma=sigma) if readout else None
+    m.scale_head = (
+        ScaleReadoutHead(2 * DIM, hidden=8, sigma=sigma, bins=bins) if readout else None
+    )
     m.scale_factorised = factorised
     m.scale_normalised = normalised
     m.scale_carry_readout = carry_readout
@@ -265,6 +269,7 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None, ray=None):
         scale_normalised=False,
         scale_carry_readout=False,
         scale_sigma=False,
+        scale_bins=0,
         ray_head=False,
     ):
         m = tiny(
@@ -275,6 +280,7 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None, ray=None):
             normalised=scale_normalised,
             carry_readout=scale_carry_readout,
             sigma=scale_sigma,
+            bins=scale_bins,
         )
         m.ray_head = RayDirectionHead(2 * DIM, hidden=8) if ray_head else None
         return m
@@ -999,3 +1005,143 @@ def test_probe_needs_a_carried_belief():
     probe = {"frames": {1}, "deltas": (0.0,), "blank": frames(S=2)}
     with pytest.raises(ValueError, match="no belief with a spread"):
         stream_depth(m, frames(S=2), window=2, amp=False, probe=probe)
+
+
+# --- scale belief, chunk 5a: a histogram belief over the log scale ---
+def test_histogram_head_is_a_distribution_whose_mean_is_the_readout():
+    head = ScaleReadoutHead(2 * DIM, hidden=8, bins=33)
+    token = torch.randn(3, 4, 2 * DIM)
+    lo, hi = ScaleReadoutHead.LOG_SCALE
+    assert head.outputs == 33 and float(head.centers[0]) == lo
+    assert float(head.centers[-1]) == hi and "centers" not in head.state_dict()
+    # a new head: the uniform histogram, readout 0 as the other heads start
+    assert torch.allclose(head.belief(token), torch.full((3, 4, 33), 1 / 33))
+    assert float(head(token).abs().max()) < 1e-5
+    with torch.no_grad():
+        for p in head.parameters():
+            p.normal_(std=0.5)
+    state = head.belief(token)
+    assert state.shape == (3, 4, 33) and float(state.min()) >= 0
+    assert torch.allclose(state.sum(-1), torch.ones(3, 4), atol=1e-5)
+    assert torch.allclose(head.log_probs(token).exp(), state, atol=1e-6)
+    assert torch.allclose(head(token), (state * head.centers).sum(-1))
+    assert torch.equal(head.mean(state), head(token))
+    # all the mass in one bin: the sigma of that bin's triangle, not 0
+    one = torch.zeros(1, 33)
+    one[0, 20] = 1.0
+    assert float(head.mean(one)) == pytest.approx(float(head.centers[20]))
+    floor = head.bin_width / math.sqrt(6.0)
+    assert float(head.log_sigma(one).exp()) == pytest.approx(floor, rel=1e-5)
+    with pytest.raises(ValueError, match="not both"):
+        ScaleReadoutHead(2 * DIM, sigma=True, bins=8)
+    with pytest.raises(ValueError, match="at least 2"):
+        ScaleReadoutHead(2 * DIM, bins=1)
+
+
+def test_widening_a_histogram_scales_its_sigma_and_keeps_its_modes():
+    head = ScaleReadoutHead(2 * DIM, hidden=8, bins=257)
+    c = head.centers
+    # a Gaussian-shaped histogram, sigma 0.4 (13 bins)
+    gauss = torch.softmax(-0.5 * ((c - 0.5) / 0.4) ** 2, -1)[None]
+    assert float(head.log_sigma(gauss).exp()) == pytest.approx(0.4, rel=0.01)
+    for delta in (-0.5, 0.5):
+        wide = head.widen(gauss, delta)
+        assert float(wide.sum()) == pytest.approx(1.0, abs=1e-5)
+        assert float(head.mean(wide)) == pytest.approx(0.5, abs=1e-3)
+        assert float(head.log_sigma(wide).exp()) == pytest.approx(
+            0.4 * math.exp(delta), rel=0.02
+        )
+    assert torch.allclose(head.widen(gauss, 0.0), gauss, atol=1e-6)
+    # two scales at once stay two scales: what a Gaussian cannot carry
+    two = torch.softmax(
+        torch.logsumexp(
+            torch.stack([-0.5 * ((c + 1) / 0.1) ** 2, -0.5 * ((c - 1) / 0.1) ** 2]), 0
+        ),
+        -1,
+    )[None]
+    wide = head.widen(two, 0.5)[0]
+    middle, peak = int((c - 0).abs().argmin()), int((c - 1).abs().argmin())
+    assert float(wide[peak]) > 10 * float(wide[middle])
+
+
+def test_two_hot_puts_a_target_on_its_two_nearest_centres():
+    centers = torch.linspace(-4.0, 4.0, 17)  # 0.5 apart
+    target = torch.tensor([0.0, 0.1, 1.25, -9.0, 9.0, 3.99])
+    w = two_hot(target, centers)
+    assert w.shape == (6, 17) and torch.allclose(w.sum(-1), torch.ones(6))
+    assert (w > 0).sum(-1).max() <= 2
+    # the weighted mean of the centres is the target; one outside goes to the end
+    assert torch.allclose(w @ centers, target.clamp(-4, 4), atol=1e-6)
+    assert float(w[0, 8]) == 1.0 and float(w[3, 0]) == 1.0 and float(w[4, 16]) == 1.0
+    assert float(w[1, 8]) == pytest.approx(0.8) and float(w[1, 9]) == pytest.approx(0.2)
+
+
+def test_histogram_readout_loss_is_least_at_the_two_hot_target():
+    centers = torch.linspace(-4.0, 4.0, 17)
+    t = torch.tensor([[0.1, 1.25, float("nan")]])
+    exact = two_hot(t[0, :2], centers)
+
+    def loss(probs):
+        preds = [
+            {
+                "scale_log": torch.zeros(1),
+                "scale_target": t[:, i],
+                "scale_log_probs": torch.log(probs[i].clamp_min(1e-30))[None],
+            }
+            for i in range(3)
+        ]
+        return float(
+            scale_readout_loss(preds, [], ScaleTarget.ORACLE, centers=centers)
+        )
+
+    uniform = torch.full((17,), 1 / 17)
+    best = loss([exact[0], exact[1], uniform])  # the frame without a target is not scored
+    entropy = -(exact * torch.log(exact.clamp_min(1e-30))).sum(-1).mean()
+    assert best == pytest.approx(float(entropy), abs=1e-6)
+    assert loss([uniform] * 3) == pytest.approx(math.log(17), abs=1e-5)
+    # the same mean, the mass one bin further out on both sides: a worse loss
+    spread = torch.roll(exact[0], 1) * 0.5 + torch.roll(exact[0], -1) * 0.5
+    assert float(spread @ centers) == pytest.approx(0.1, abs=1e-6)
+    assert loss([spread, exact[1], uniform]) > best + 0.5
+
+
+def test_histogram_belief_is_carried_as_its_probabilities(monkeypatch):
+    cfg = ScaleTokenCfg(**ORACLE, carry=ScaleCarry.READOUT, bins=16)
+    m = metric_model(monkeypatch, cfg, window=2).eval()
+    agg, head = m.model.aggregator, m.model.scale_head
+    assert agg.scale_carry.embed.in_features == 16
+    assert m.model.scale_belief_head() is head
+    fs = gt_frames(S=5)
+    with torch.no_grad():
+        head.net[-1].weight.normal_(std=0.5)
+        agg.scale_carry.proj.weight.normal_(std=0.5)
+        out = m(fs)
+        base = depth_of(out)
+        logp = torch.stack([r["scale_log_probs"] for r in out.ress], 1)
+        s = torch.stack([r["scale_log"] for r in out.ress], 1)
+        assert logp.shape == (1, 5, 16)
+        # the output's scale is the histogram's mean
+        assert torch.allclose(s, (logp.exp() * head.centers).sum(-1), atol=1e-5)
+        assert torch.stack([r["scale_log_sigma"] for r in out.ress], 1).shape == (1, 5)
+        # the histogram carried changes what the next frames predict: it is state
+        head.net[-1].bias[3] = 2.0
+        other = depth_of(m(fs))
+        assert not torch.allclose(other[:, 1:], base[:, 1:])
+        streamed = stream_depth(m, fs, 2, amp=False)
+        assert np.allclose(streamed, other[0, ..., 0].numpy(), rtol=1e-4, atol=1e-5)
+        carry = StreamCarry()
+        m(fs[:2], carry=carry)
+        assert carry.scale_prev.shape == (1, 16)
+        assert float(carry.scale_prev.sum()) == pytest.approx(1.0, abs=1e-5)
+    m.train()
+    out = m(fs)
+    loss = scale_readout_loss(out.ress, fs, ScaleTarget.ORACLE, centers=head.centers)
+    (g,) = torch.autograd.grad(loss, head.net[-1].bias)
+    assert float(g.abs().max()) > 0
+    for bad in (dict(bins=16, sigma=True), dict(bins=1)):
+        with pytest.raises(ValueError, match="bins"):
+            ScaleTokenCfg(**ORACLE, carry=ScaleCarry.READOUT, **bad).validate()
+    with pytest.raises(ValueError, match="bins"):
+        ScaleTokenCfg(
+            enabled=True, readout=ScaleReadout.NONE, readout_weight=0, bins=16
+        ).validate()

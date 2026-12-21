@@ -993,7 +993,16 @@ def train_loop(
                     # the target at frame t reads frames 0..t (`start` is the
                     # chunk's first frame in the clip)
                     readout = scale_readout_loss(
-                        result["pred"], batch, st.target, start, nll=st.sigma
+                        result["pred"],
+                        batch,
+                        st.target,
+                        start,
+                        nll=st.sigma,
+                        centers=(
+                            unwrapped_model.model.scale_head.centers
+                            if st.bins
+                            else None
+                        ),
                     )
                     loss = loss + st.readout_weight * readout
                     details["scale_readout"] = readout.detach()
@@ -1019,19 +1028,20 @@ def train_loop(
                         ok = torch.isfinite(t)
                         if ok.any():
                             details["scale_target_mean"] = t[ok].mean()
-                            # the same in every arm (scale_readout is an L1 or
-                            # a likelihood, by arm)
+                            # the same in every arm (scale_readout is an L1, a
+                            # likelihood or a cross entropy, by arm)
                             details["scale_abs_error"] = (
                                 (s.detach().float() - t)[ok].abs().mean()
                             )
-                    if st.sigma:
+                    if st.sigma or st.bins:
                         log_sigma = torch.stack(
                             [p["scale_log_sigma"] for p in result["pred"]]
                         )
                         sigma = log_sigma.detach().exp()
                         details["scale_sigma_mean"] = sigma.mean()
                         # against the head's lower bound (ScaleReadoutHead
-                        # .LOG_SIGMA, 1e-4): a sigma resting on it is not a belief
+                        # .LOG_SIGMA, 1e-4; for a histogram 0.41 of a bin):
+                        # a sigma resting on it is not a belief
                         details["scale_sigma_min"] = sigma.min()
                 if mcfg.ray_head.enabled:
                     rays = ray_direction_loss(

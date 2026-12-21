@@ -422,7 +422,8 @@ class StreamingDepthExport(nn.Module):
         if self.has_scale_state:
             # the token (frame + global halves), or the one number it reads out
             dim = 2 * self.aggregator.scale_token.shape[-1]
-            # (its log scale, and its log sigma for a Gaussian belief)
+            # (its log scale, and its log sigma for a Gaussian belief), or the
+            # bin probabilities of a histogram belief
             cache.append(
                 torch.zeros(
                     b, self.scale_head.outputs if self.scale_carry_readout else dim
