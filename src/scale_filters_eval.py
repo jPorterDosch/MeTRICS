@@ -23,6 +23,11 @@ as distributions over s*_t (NLL, CRPS, coverage of the 90% interval), under
 the parameters above and under those with the least CRPS on the tuning clips
 ("crps_tuned"): the point error does not say how wide a belief should be.
 
+The model's own belief, where it has one, is scored the same way
+(model_belief): a Gaussian readout as a Gaussian; a histogram readout (the
+run's readout_hist.npz) as the histogram it is, next to the Gaussian of its
+mean and sigma, and read as its mean, its median and its mode.
+
 Writes <out>/filters.json and <out>/filters_retention.png.
 """
 
@@ -208,6 +213,11 @@ def calibration(kind, mode, params, clips) -> dict | None:
                 crps.append(SB.histogram_crps(edges, probs, target))
                 low, high = SB.histogram_interval(edges, probs, LEVEL)
             inside.append(low <= target <= high)
+    return _calibration(nll, crps, inside)
+
+
+def _calibration(nll: list, crps: list, inside: list) -> dict | None:
+    """The scores of a belief over its frames; None without a frame."""
     if not nll:
         return None
     nll = np.array(nll)
@@ -243,11 +253,25 @@ def r_check(clips) -> dict:
 
 
 def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
-    """The model's own Gaussian belief (mean: the scale of its output, m_t;
-    sigma: its readout's, clip["sigma"]) scored as the filters' beliefs are
+    """The model's own belief scored as the filters' beliefs are
     (calibration), with its sigma against the frames since the last metric
     observation. None for a model without a sigma. Nothing is tuned here: the
-    belief is what training made it."""
+    belief is what training made it.
+
+    "calibration_gaussian": the Gaussian of mean m_t (the scale of the
+    model's output) and the readout's sigma (clip["sigma"]) -- the belief
+    itself for a Gaussian readout, the Gaussian with the mean and the sigma
+    of the histogram for a histogram one.
+
+    A histogram readout (clip["probs"], [S, K] over clip["centers"]) is also
+    scored as a histogram: its mass in bin k uniform over centre_k +- half a
+    bin, the density the histogram filter is scored with. The bins are moved
+    by m_t minus the histogram's mean, so its mean is m_t as the Gaussian's
+    is (nothing, where the output's scale is the readout). "calibration" is
+    then this score, and "readouts" the error |s*_t - estimate| over the
+    frames from the first fed one of the histogram read as its mean (m_t),
+    its median and its mode: what the shape of the belief is worth beyond its
+    two moments, and whether another reading of it is a better scale."""
     nll, crps, inside = [], [], []
     for c in clips:
         ok = np.isfinite(c["oracle"]) & np.isfinite(c["sigma"]) & np.isfinite(c["m"])
@@ -256,18 +280,47 @@ def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
             crps.append(SB.gaussian_crps(mu, sigma, target))
             low, high = SB.gaussian_interval(mu, sigma, LEVEL)
             inside.append(low <= target <= high)
-    if not nll:
+    gaussian = _calibration(nll, crps, inside)
+    if gaussian is None:
         return None
-    return {
-        "calibration": {
-            "nll_median": float(np.median(nll)),
-            "nll_infinite": float(np.mean(~np.isfinite(nll))),
-            "crps_mean": float(np.mean(crps)),
-            f"coverage_{int(LEVEL * 100)}": float(np.mean(inside)),
-            "frames": len(nll),
-        },
+    out = {
+        "kind": "gaussian",
+        "calibration": gaussian,
+        "calibration_gaussian": gaussian,
         "sigma_since_fed": SB.retention(np.stack([c["sigma"] for c in clips]), fed),
     }
+    if any(c.get("probs") is None for c in clips):
+        return out
+    nll, crps, inside = [], [], []
+    errors = {"mean": [], "median": [], "mode": []}
+    for c in clips:
+        centers = c["centers"]
+        width = centers[1] - centers[0]
+        edges = np.r_[centers - width / 2, centers[-1] + width / 2]
+        points = SF.histogram_points(c["probs"], edges)
+        shift = c["m"] - points["mean"]
+        for rule, err in errors.items():
+            err.append(np.abs(c["oracle"] - (points[rule] + shift)))
+        ok = np.isfinite(c["oracle"]) & np.isfinite(shift)
+        for t in np.flatnonzero(ok):
+            moved, probs, target = edges + shift[t], c["probs"][t], c["oracle"][t]
+            nll.append(SB.histogram_nll(moved, probs, target))
+            crps.append(SB.histogram_crps(moved, probs, target))
+            low, high = SB.histogram_interval(moved, probs, LEVEL)
+            inside.append(low <= target <= high)
+    histogram = _calibration(nll, crps, inside)
+    if histogram is None:
+        return out
+    out["kind"] = "histogram"
+    out["calibration"] = histogram
+    out["readouts"] = {
+        rule: {
+            "after_first_fed": after_first_fed(np.stack(err), fed),
+            "since_fed": SB.retention(np.stack(err), fed),
+        }
+        for rule, err in errors.items()
+    }
+    return out
 
 
 def sigma_gain(
@@ -463,6 +516,7 @@ def load(run: Path) -> tuple[dict, dict]:
 
     with open(run / "summary.json") as f:
         summary = json.load(f)
+    beliefs = SD.read_histograms(run / "readout_hist.npz")
     header, rows = SD.read_rows(run / "per_frame.csv")
     missing = [name for name in SD.MEASUREMENTS if name not in header]
     if missing:
@@ -483,6 +537,9 @@ def load(run: Path) -> tuple[dict, dict]:
                     v.get("readout_log_sigma", np.full(len(v["z_n"]), np.nan))
                 ),
                 "name": name,
+                # a histogram readout's [S, K] bin probabilities; None without
+                "probs": beliefs.get(label, {}).get("clips", {}).get(name),
+                "centers": beliefs.get(label, {}).get("centers"),
             }
             for (label, name), v in series.items()
             if label == curve.label

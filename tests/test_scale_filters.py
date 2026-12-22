@@ -208,6 +208,92 @@ def test_model_belief_is_scored_like_a_filter_belief():
     assert blind["crps_mean"] > cal["crps_mean"]
 
 
+# --- chunk 5b: a histogram readout scored as a histogram ---
+def test_histograms_of_a_run_come_back_as_written(tmp_path):
+    rng = np.random.default_rng(0)
+
+    def probs(S, K):
+        p = rng.random((S, K))
+        return p / p.sum(1, keepdims=True)
+
+    beliefs = {
+        "hist (dropout @20)": {
+            "centers": np.linspace(-4.0, 4.0, 16),
+            "clips": {"scene0/a": probs(5, 16), "scene1/b": probs(5, 16)},
+        },
+        "other": {"centers": np.linspace(-4.0, 4.0, 8), "clips": {"s": probs(5, 8)}},
+    }
+    SD.write_histograms(tmp_path / "readout_hist.npz", beliefs)
+    back = SD.read_histograms(tmp_path / "readout_hist.npz")
+    assert list(back) == list(beliefs)
+    for label, entry in beliefs.items():
+        np.testing.assert_array_equal(back[label]["centers"], entry["centers"])
+        assert list(back[label]["clips"]) == list(entry["clips"])
+        for name, p in entry["clips"].items():
+            np.testing.assert_allclose(back[label]["clips"][name], p, atol=1e-7)
+    assert SD.read_histograms(tmp_path / "none.npz") == {}
+
+
+def test_model_histogram_is_scored_as_a_histogram_and_as_its_gaussian():
+    rng = np.random.default_rng(0)
+    S, K = 40, 257
+    centers = np.linspace(-4.0, 4.0, K)
+    fed = np.zeros(S, bool)
+    fed[:10] = True
+    clips = []
+    for n in range(8):
+        m = 1.0 + 0.01 * rng.normal(size=S)
+        # without depth the scale is one of two, 0.2 either side of the mean,
+        # and the histogram says so: a peak on each
+        side = np.where(fed, 0.0, 0.2)
+        oracle = m + side * rng.choice([-1.0, 1.0], S) + rng.normal(0, 0.02, S)
+        peaks = sum(
+            np.exp(-0.5 * ((centers[None] - (m + sign * side)[:, None]) / 0.04) ** 2)
+            for sign in (-1.0, 1.0)
+        )
+        probs = peaks / peaks.sum(1, keepdims=True)
+        mean = probs @ centers
+        var = (probs * (centers[None] - mean[:, None]) ** 2).sum(1)
+        clips.append(
+            {
+                "m": m,
+                "oracle": oracle,
+                "sigma": np.sqrt(var + (centers[1] - centers[0]) ** 2 / 6),
+                "probs": probs,
+                "centers": centers,
+            }
+        )
+    belief = FE.model_belief(clips, fed)
+    assert belief["kind"] == "histogram"
+    hist, gauss = belief["calibration"], belief["calibration_gaussian"]
+    assert hist["frames"] == gauss["frames"] == 8 * S
+    assert hist["nll_infinite"] == 0.0
+    # two peaks are a better belief than the Gaussian with their mean and sigma
+    assert hist["crps_mean"] < gauss["crps_mean"]
+    assert 0.8 < hist["coverage_90"] <= 1.0
+    readouts = belief["readouts"]
+    assert set(readouts) == {"mean", "median", "mode"}
+    # the mean sits between the two scales: 0.2 off on the frames without depth
+    assert readouts["mean"]["after_first_fed"] == pytest.approx(0.2, abs=0.03)
+    gap = readouts["mode"]["since_fed"]["gap"]
+    assert readouts["mode"]["since_fed"]["median"][gap.index(0)] < 0.05
+    # the bins are read around the output's scale m_t: a histogram whose own
+    # mean is half a unit off scores the same
+    for c in clips:
+        c["probs"] = np.roll(c["probs"], 16, axis=1)
+    moved = FE.model_belief(clips, fed)
+    assert moved["calibration"]["crps_mean"] == pytest.approx(hist["crps_mean"])
+    assert moved["readouts"]["mean"]["after_first_fed"] == pytest.approx(
+        readouts["mean"]["after_first_fed"]
+    )
+    # a Gaussian readout has no bins: its own Gaussian is its belief
+    for c in clips:
+        c["probs"] = None
+    plain = FE.model_belief(clips, fed)
+    assert plain["kind"] == "gaussian" and "readouts" not in plain
+    assert plain["calibration"] == plain["calibration_gaussian"] == gauss
+
+
 def _probe(gain_of, deltas=(-1.0, 0.0, 1.0), clips=("a", "b", "c"), prior=1.0):
     """sigma_probe.csv rows of a model whose gain at `delta` is gain_of(delta),
     its measurements at other distances from the prior on every frame."""

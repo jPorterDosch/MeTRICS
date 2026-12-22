@@ -52,8 +52,11 @@ def stream_depth(
     frame, [S] float64 each (NaN where the model has none): "readout_log",
     the readout head's log scale (the token's own estimate of the scene's
     scale, StreamVGGT.scale_log), "readout_log_sigma", the log sigma of a
-    Gaussian readout (StreamVGGT.scale_log_sigma), and "token_norm", the L2
-    norm of the newest frame's last-layer scale token.
+    Gaussian readout or the standard deviation of a histogram one
+    (StreamVGGT.scale_log_sigma), and "token_norm", the L2 norm of the newest
+    frame's last-layer scale token. A histogram readout also gives
+    "readout_probs", [S, K] float32, its bin probabilities on every frame
+    (over the head's `centers`); None for any other model.
 
     `probe`: the sigma intervention, for a model that carries a belief
     with a spread (StreamVGGT.scale_belief_head: today a Gaussian, state
@@ -85,6 +88,7 @@ def stream_depth(
     readouts = np.full(len(views), np.nan)
     sigmas = np.full(len(views), np.nan)
     norms = np.full(len(views), np.nan)
+    probs = []  # a histogram readout's [K] bin probabilities, per frame
 
     def step(i, view, kv, state):
         """Frame i through the conditioning and the aggregator, on the cache
@@ -150,6 +154,9 @@ def stream_depth(
         log_sigma = inner.scale_log_sigma(tokens)
         if log_sigma is not None:
             sigmas[i] = float(log_sigma[0, -1])
+        log_probs = inner.scale_log_probs(tokens) if scale_out is not None else None
+        if log_probs is not None:
+            probs.append(log_probs[0, -1].exp().float().cpu().numpy())
         if idx is not None:
             norms[i] = float(tokens[-1][0, -1, idx].float().norm())
         out.append(depth[0, 0, :, :, 0].float().cpu().numpy())
@@ -161,4 +168,5 @@ def stream_depth(
         scale_out["readout_log"] = readouts
         scale_out["readout_log_sigma"] = sigmas
         scale_out["token_norm"] = norms
+        scale_out["readout_probs"] = np.stack(probs) if probs else None
     return np.stack(out)

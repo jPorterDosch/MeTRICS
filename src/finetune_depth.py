@@ -1033,6 +1033,13 @@ def train_loop(
                             details["scale_abs_error"] = (
                                 (s.detach().float() - t)[ok].abs().mean()
                             )
+                            if st.bins:
+                                # targets the histogram cannot say: two_hot
+                                # puts them on its end bin, a scale of
+                                # e^-4 or e^4, whatever they are
+                                centers = unwrapped_model.model.scale_head.centers
+                                outside = (t[ok] < centers[0]) | (t[ok] > centers[-1])
+                                details["scale_target_outside"] = outside.float().mean()
                     if st.sigma or st.bins:
                         log_sigma = torch.stack(
                             [p["scale_log_sigma"] for p in result["pred"]]

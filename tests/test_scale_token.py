@@ -978,6 +978,7 @@ def test_stream_depth_records_sigma_and_probes_without_touching_the_stream():
     plain = {}
     ref = stream_depth(m, fs, window=2, amp=False, scale_out=plain)
     assert np.isfinite(plain["readout_log_sigma"]).all()
+    assert plain["readout_probs"] is None  # a Gaussian has no bins
     held = {}
     probe = {"frames": {0, 2, 4}, "deltas": (-1.0, 0.0, 1.0), "blank": fs}
     got = stream_depth(m, fs, window=2, amp=False, scale_out=held, probe=probe)
@@ -1162,8 +1163,14 @@ def test_histogram_belief_is_carried_as_its_probabilities(monkeypatch):
         head.net[-1].bias[3] = 2.0
         other = depth_of(m(fs))
         assert not torch.allclose(other[:, 1:], base[:, 1:])
-        streamed = stream_depth(m, fs, 2, amp=False)
+        held = {}
+        streamed = stream_depth(m, fs, 2, amp=False, scale_out=held)
         assert np.allclose(streamed, other[0, ..., 0].numpy(), rtol=1e-4, atol=1e-5)
+        # the evaluation gets the histogram of every frame, not only its mean
+        assert held["readout_probs"].shape == (5, 16)
+        np.testing.assert_allclose(
+            held["readout_probs"] @ head.centers.numpy(), held["readout_log"], atol=1e-5
+        )
         carry = StreamCarry()
         m(fs[:2], carry=carry)
         assert carry.scale_prev.shape == (1, 16)

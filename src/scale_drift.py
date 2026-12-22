@@ -873,6 +873,36 @@ HEADERS = {
 _TEXT = {"curve", "clip", "perturbation", "pair", "run"}
 
 
+def write_histograms(path: Path, beliefs: dict) -> None:
+    """readout_hist.npz: the histogram readouts of a dropout run. `beliefs`:
+    {curve label: {"centers": [K] bin centres, "clips": {clip name: [S, K]
+    bin probabilities}}}. Per curve j of `labels`: clips_j (names),
+    centers_j and probs_j [clips, S, K] float32."""
+    arrays = {"labels": np.array(list(beliefs))}
+    for j, entry in enumerate(beliefs.values()):
+        arrays[f"clips_{j}"] = np.array(list(entry["clips"]))
+        arrays[f"centers_{j}"] = np.asarray(entry["centers"], np.float64)
+        arrays[f"probs_{j}"] = np.stack(list(entry["clips"].values())).astype(np.float32)
+    np.savez_compressed(path, **arrays)
+
+
+def read_histograms(path: Path) -> dict:
+    """write_histograms' file back as its `beliefs`; {} without the file (a
+    run with no histogram readout, or from before 2026-12-21)."""
+    if not Path(path).exists():
+        return {}
+    out = {}
+    with np.load(path) as data:
+        for j, label in enumerate(data["labels"].tolist()):
+            names = data[f"clips_{j}"].tolist()
+            probs = data[f"probs_{j}"].astype(np.float64)
+            out[label] = {
+                "centers": data[f"centers_{j}"],
+                "clips": dict(zip(names, probs, strict=True)),
+            }
+    return out
+
+
 def header_for(experiment: str) -> list[str]:
     return HEADERS.get(experiment, HEADERS["response"])
 
@@ -938,8 +968,12 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
     --sigma-probe DELTA ...: the sigma intervention on every curve that
     carries a belief over its output's scale (carries_belief), on each frame its schedule
     feeds after the first (stream_depth's `probe`), written to
-    <out>/sigma_probe.csv (PROBE_HEADER)."""
-    rows, probed = [], []
+    <out>/sigma_probe.csv (PROBE_HEADER).
+
+    A histogram readout's bin probabilities on every frame go to
+    <out>/readout_hist.npz (write_histograms), under the condition its sigma
+    is recorded under: only a normalised readout."""
+    rows, probed, beliefs = [], [], {}
     for n, seq in enumerate(seqs):
         gt, views, scored, _, box = _clip(seq, spec, bench, device)
         scenes = {}  # readout target -> [S], on the views before any dropout
@@ -1008,6 +1042,15 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
             log_sigma = nan
             if getattr(inner, "scale_normalised", False):
                 log_sigma = held.get("readout_log_sigma", nan)
+                if held.get("readout_probs") is not None:
+                    entry = beliefs.setdefault(
+                        curve.label,
+                        {
+                            "centers": inner.scale_head.centers.cpu().numpy(),
+                            "clips": {},
+                        },
+                    )
+                    entry["clips"][seq.name] = held["readout_probs"]
             norm = held.get("token_norm", nan)
             rows += [
                 (
@@ -1036,6 +1079,8 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
             w = csv.writer(f)
             w.writerow(PROBE_HEADER)
             w.writerows(probed)
+    if beliefs:
+        write_histograms(args.out / "readout_hist.npz", beliefs)
     return rows
 
 
