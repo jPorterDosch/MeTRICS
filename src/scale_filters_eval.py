@@ -260,8 +260,11 @@ def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
 
     "calibration_gaussian": the Gaussian of mean m_t (the scale of the
     model's output) and the readout's sigma (clip["sigma"]) -- the belief
-    itself for a Gaussian readout, the Gaussian with the mean and the sigma
-    of the histogram for a histogram one.
+    itself for a Gaussian readout. For a histogram readout, the Gaussian with
+    the mean and the sigma of the histogram AS IT IS SCORED here (flat bins,
+    a variance of width^2 / 12 each; the readout's own sigma counts a bin as
+    a triangle, width^2 / 6, and would be 1.4 times wider on a one-bin
+    belief): the two scores then differ by the shape alone.
 
     A histogram readout (clip["probs"], [S, K] over clip["centers"]) is also
     scored as a histogram: its mass in bin k uniform over centre_k +- half a
@@ -292,6 +295,7 @@ def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
     if any(c.get("probs") is None for c in clips):
         return out
     nll, crps, inside = [], [], []
+    moments = ([], [], [])  # the Gaussian of the same two moments
     errors = {"mean": [], "median": [], "mode": []}
     for c in clips:
         centers = c["centers"]
@@ -299,6 +303,8 @@ def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
         edges = np.r_[centers - width / 2, centers[-1] + width / 2]
         points = SF.histogram_points(c["probs"], edges)
         shift = c["m"] - points["mean"]
+        spread = (c["probs"] * (centers[None] - points["mean"][:, None]) ** 2).sum(1)
+        sigmas = np.sqrt(spread + width**2 / 12)
         for rule, err in errors.items():
             err.append(np.abs(c["oracle"] - (points[rule] + shift)))
         ok = np.isfinite(c["oracle"]) & np.isfinite(shift)
@@ -308,11 +314,17 @@ def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
             crps.append(SB.histogram_crps(moved, probs, target))
             low, high = SB.histogram_interval(moved, probs, LEVEL)
             inside.append(low <= target <= high)
+            mu, sigma = c["m"][t], sigmas[t]
+            moments[0].append(SB.gaussian_nll(mu, sigma, target))
+            moments[1].append(SB.gaussian_crps(mu, sigma, target))
+            low, high = SB.gaussian_interval(mu, sigma, LEVEL)
+            moments[2].append(low <= target <= high)
     histogram = _calibration(nll, crps, inside)
     if histogram is None:
         return out
     out["kind"] = "histogram"
     out["calibration"] = histogram
+    out["calibration_gaussian"] = _calibration(*moments)
     out["readouts"] = {
         rule: {
             "after_first_fed": after_first_fed(np.stack(err), fed),

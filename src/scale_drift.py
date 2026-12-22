@@ -1079,6 +1079,8 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
             w = csv.writer(f)
             w.writerow(PROBE_HEADER)
             w.writerows(probed)
+    # none in this run: a file an earlier run left in <out> is not this one's
+    (args.out / "readout_hist.npz").unlink(missing_ok=True)
     if beliefs:
         write_histograms(args.out / "readout_hist.npz", beliefs)
     return rows

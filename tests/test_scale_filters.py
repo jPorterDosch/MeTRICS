@@ -291,7 +291,19 @@ def test_model_histogram_is_scored_as_a_histogram_and_as_its_gaussian():
         c["probs"] = None
     plain = FE.model_belief(clips, fed)
     assert plain["kind"] == "gaussian" and "readouts" not in plain
-    assert plain["calibration"] == plain["calibration_gaussian"] == gauss
+    assert plain["calibration"] == plain["calibration_gaussian"]
+    # all the mass in one bin: the Gaussian beside it is as wide as the bin is
+    # scored (width / sqrt(12)), not as the readout's own sigma (1.4 of it)
+    width = centers[1] - centers[0]
+    for c in clips:
+        c["probs"] = np.zeros((S, K))
+        c["probs"][:, 160] = 1.0
+        c["sigma"] = np.full(S, width / math.sqrt(6))
+        c["oracle"] = c["m"] + width / 4
+    one = FE.model_belief(clips, fed)
+    expected = 0.5 * math.log(2 * math.pi * width**2 / 12) + 0.5 * (0.25**2 * 12)
+    assert one["calibration_gaussian"]["nll_median"] == pytest.approx(expected)
+    assert one["calibration"]["nll_median"] == pytest.approx(math.log(width))
 
 
 def _probe(gain_of, deltas=(-1.0, 0.0, 1.0), clips=("a", "b", "c"), prior=1.0):
