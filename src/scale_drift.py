@@ -478,6 +478,7 @@ PROBE_HEADER = [
     "readout_log",
     "carried_log",
     "carried_log_sigma",
+    "probed_log_sigma",
 ]
 
 

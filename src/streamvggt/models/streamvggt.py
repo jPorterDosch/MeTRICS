@@ -133,10 +133,33 @@ class ScaleReadoutHead(nn.Module):
     def widen(self, state: torch.Tensor, delta: float) -> Optional[torch.Tensor]:
         """A copy of a belief() `state` less or more sure of the same scale;
         None for a head whose state has no spread to change. A Gaussian's log
-        sigma gets `delta` added (sigma times e^delta). A histogram is raised
-        to the power e^(-2 delta) and renormalised: on a Gaussian-shaped one
-        that is the same sigma times e^delta, and its modes stay where they
-        are."""
+        sigma gets `delta` added (sigma times e^delta).
+
+        A histogram is BLURRED to widen it (delta > 0): every bin's mass is
+        spread over its neighbours by a bell of the variance that brings the
+        histogram's own (log_sigma) to sigma^2 e^(2 delta). Mass only moves
+        sideways, so the mean stays and the far bins stay as empty as they
+        were. (Raising the probabilities to a power below 1 instead lifts
+        every near-empty bin: a sharp histogram becomes a nearly flat one
+        with its mean at the middle of the range.) To narrow it (delta < 0)
+        the probabilities are raised to the power e^(-2 delta) > 1, which
+        cannot go under the one-bin floor of log_sigma. Neither is exact for
+        every shape: log_sigma of the result says what was reached."""
+        if self.bins and delta > 0:
+            width = self.bin_width
+            # the variance to add, [..., 1, 1]
+            add = (torch.exp(2.0 * self.log_sigma(state)) * math.expm1(2.0 * delta))[..., None, None]
+            index = torch.arange(self.bins, device=state.device)
+            apart = (index[:, None] - index[None, :]).abs().to(state.dtype)  # [K, K] bins
+            bell = torch.exp(-0.5 * (apart * width).square() / add)
+            # under one bin the sampled bell is a spike that adds nothing:
+            # there, the three-bin kernel of exactly that variance
+            side = (add / (2.0 * width**2)).clamp(max=0.5)
+            three = torch.where(apart == 0, 1.0 - 2.0 * side, torch.where(apart == 1, side, 0.0 * side))
+            kernel = torch.where(add < width**2, three, bell)  # [..., to, from]
+            # each bin's mass is kept (at an end of the range it stays inside)
+            kernel = kernel / kernel.sum(-2, keepdim=True)
+            return (kernel @ state[..., None])[..., 0]
         if self.bins:
             logp = torch.log(state.clamp_min(1e-30)) * math.exp(-2.0 * delta)
             return F.softmax(logp, dim=-1)

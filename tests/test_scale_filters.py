@@ -232,6 +232,7 @@ def _probe(gain_of, deltas=(-1.0, 0.0, 1.0), clips=("a", "b", "c"), prior=1.0):
                             "readout_log": readout,
                             "carried_log": prior,
                             "carried_log_sigma": math.log(0.02),
+                            "probed_log_sigma": math.log(0.02) + delta,
                         }
                     )
         held[name] = {

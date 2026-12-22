@@ -987,7 +987,8 @@ def test_stream_depth_records_sigma_and_probes_without_touching_the_stream():
     # frame 0 carries nothing in, so it is not probed; 2 and 4: 3 deltas x fed/blank
     rows = probe["rows"]
     assert sorted({r[0] for r in rows}) == [2, 4] and len(rows) == 12
-    for frame, delta, fed, readout, carried, carried_sigma in rows:
+    for frame, delta, fed, readout, carried, carried_sigma, probed_sigma in rows:
+        assert probed_sigma == pytest.approx(carried_sigma + delta, abs=1e-5)
         assert carried == pytest.approx(plain["readout_log"][frame - 1], rel=1e-5)
         assert carried_sigma == pytest.approx(
             plain["readout_log_sigma"][frame - 1], rel=1e-5, abs=1e-6
@@ -1040,28 +1041,46 @@ def test_histogram_head_is_a_distribution_whose_mean_is_the_readout():
 
 def test_widening_a_histogram_scales_its_sigma_and_keeps_its_modes():
     head = ScaleReadoutHead(2 * DIM, hidden=8, bins=257)
-    c = head.centers
+    c, w = head.centers, head.bin_width
+
+    def sigma(state):
+        return float(head.log_sigma(state).exp())
+
     # a Gaussian-shaped histogram, sigma 0.4 (13 bins)
     gauss = torch.softmax(-0.5 * ((c - 0.5) / 0.4) ** 2, -1)[None]
-    assert float(head.log_sigma(gauss).exp()) == pytest.approx(0.4, rel=0.01)
+    assert sigma(gauss) == pytest.approx(0.4, rel=0.01)
     for delta in (-0.5, 0.5):
         wide = head.widen(gauss, delta)
         assert float(wide.sum()) == pytest.approx(1.0, abs=1e-5)
         assert float(head.mean(wide)) == pytest.approx(0.5, abs=1e-3)
-        assert float(head.log_sigma(wide).exp()) == pytest.approx(
-            0.4 * math.exp(delta), rel=0.02
-        )
+        assert sigma(wide) == pytest.approx(0.4 * math.exp(delta), rel=0.02)
     assert torch.allclose(head.widen(gauss, 0.0), gauss, atol=1e-6)
-    # two scales at once stay two scales: what a Gaussian cannot carry
-    two = torch.softmax(
-        torch.logsumexp(
-            torch.stack([-0.5 * ((c + 1) / 0.1) ** 2, -0.5 * ((c - 1) / 0.1) ** 2]), 0
-        ),
-        -1,
-    )[None]
-    wide = head.widen(two, 0.5)[0]
-    middle, peak = int((c - 0).abs().argmin()), int((c - 1).abs().argmin())
-    assert float(wide[peak]) > 10 * float(wide[middle])
+    # what training makes: two bins of mass over a floor of near-empty ones.
+    # Widened, it is the same scale less surely -- the floor is not lifted
+    sharp = torch.full((1, 257), 1e-10)
+    sharp[0, 147], sharp[0, 148] = 0.6, 0.4
+    sharp = sharp / sharp.sum()
+    at = float(head.mean(sharp))
+    for delta in (0.1, 0.5, 1.0, 2.0):  # under a bin of blur, and well over
+        wide = head.widen(sharp, delta)
+        assert float(wide.sum()) == pytest.approx(1.0, abs=1e-5)
+        assert float(head.mean(wide)) == pytest.approx(at, abs=1e-4)
+        assert sigma(wide) == pytest.approx(sigma(sharp) * math.exp(delta), rel=0.03)
+        far = (c - at).abs() > 6 * sigma(wide) + w
+        assert float(wide[0, far].sum()) < 1e-6
+    # narrowed: no further than one bin's own spread
+    assert sigma(head.widen(sharp, -1.0)) >= w / math.sqrt(6.0) - 1e-6
+    # a batch, each row by its own sigma
+    both = head.widen(torch.cat([gauss, sharp]), 0.5)
+    assert torch.allclose(both[0], head.widen(gauss, 0.5)[0], atol=1e-6)
+    assert torch.allclose(both[1], head.widen(sharp, 0.5)[0], atol=1e-6)
+    # two scales at once stay two scales under a small widening: what a
+    # Gaussian cannot carry
+    two = torch.zeros(1, 257)
+    two[0, 96], two[0, 160] = 0.5, 0.5  # log scale -1 and 1
+    wide = head.widen(two, 0.05)[0]
+    assert float(head.mean(wide[None])) == pytest.approx(0.0, abs=1e-4)
+    assert float(wide[160]) > 10 * float(wide[128]) and float(wide[96]) > 10 * float(wide[128])
 
 
 def test_two_hot_puts_a_target_on_its_two_nearest_centres():

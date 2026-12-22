@@ -303,7 +303,9 @@ def sigma_gain(
     raw pixel variance alone is far too sure of a measurement (r_check), and
     its gain would sit at 1 whatever the sigma -- and the prior is the
     carried belief after one step of the walk,
-    P = exp(2 (carried log sigma + delta)) + q."""
+    P = exp(2 probed log sigma) + q, the probed log sigma that of the state
+    the frame was really given (carried + delta for a Gaussian; what widening
+    reached for a histogram)."""
     params = params or {}
     points: dict = {}
     for row in probe:
@@ -318,7 +320,7 @@ def sigma_gain(
         z, prior = c["z"][frame], pair[0]["readout_log"]
         if not np.isfinite(z):
             continue
-        P = math.exp(2.0 * (pair[1]["carried_log_sigma"] + delta))
+        P = math.exp(2.0 * pair[1]["probed_log_sigma"])
         P += params.get("q", 0.0)
         R = float(
             SF.measurement_variance(

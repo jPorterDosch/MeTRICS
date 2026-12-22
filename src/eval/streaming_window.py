@@ -64,7 +64,9 @@ def stream_depth(
     with its depth and once without: the carried mean, the cache and the
     image are the same in all of them. probe["rows"] gets (frame, delta,
     fed 1/0, readout log scale, carried log scale, carried log sigma before
-    the delta). What the measurement moves the readout by, against delta, is
+    the delta, the log sigma of the state the frame was given: carried +
+    delta for a Gaussian, what ScaleReadoutHead.widen reached for a
+    histogram). What the measurement moves the readout by, against delta, is
     the gain the model gives a measurement as a function of its own sigma
     (scale_filters_eval.sigma_gain).
 
@@ -123,8 +125,9 @@ def stream_depth(
                             float(delta),
                             fed,
                             float(inner.scale_log(tokens)[0, -1]),
-                            float(scale_prev[0, 0]),
+                            float(head.mean(scale_prev)[0]),
                             float(head.log_sigma(scale_prev)[0]),
+                            float(head.log_sigma(state)[0]),
                         )
                     )
         images, tokens, patch_start_idx, past_kv, depth_residuals = step(
