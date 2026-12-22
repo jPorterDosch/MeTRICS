@@ -152,11 +152,14 @@ class ScaleReadoutHead(nn.Module):
             index = torch.arange(self.bins, device=state.device)
             apart = (index[:, None] - index[None, :]).abs().to(state.dtype)  # [K, K] bins
             bell = torch.exp(-0.5 * (apart * width).square() / add)
-            # under one bin the sampled bell is a spike that adds nothing:
-            # there, the three-bin kernel of exactly that variance
-            side = (add / (2.0 * width**2)).clamp(max=0.5)
+            # far under one bin the sampled bell is a spike that adds nothing:
+            # there, the three-bin kernel of exactly that variance. Only
+            # while it leaves half the mass in the bin (above that it puts
+            # more on the two neighbours than on the bin, and a sharp peak
+            # comes out as two); from there the bell is within 0.2%
+            side = (add / (2.0 * width**2)).clamp(max=0.25)
             three = torch.where(apart == 0, 1.0 - 2.0 * side, torch.where(apart == 1, side, 0.0 * side))
-            kernel = torch.where(add < width**2, three, bell)  # [..., to, from]
+            kernel = torch.where(add < 0.5 * width**2, three, bell)  # [..., to, from]
             # each bin's mass is kept (at an end of the range it stays inside)
             kernel = kernel / kernel.sum(-2, keepdim=True)
             return (kernel @ state[..., None])[..., 0]

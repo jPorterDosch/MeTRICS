@@ -1095,6 +1095,22 @@ def test_two_hot_puts_a_target_on_its_two_nearest_centres():
     assert float(w[1, 8]) == pytest.approx(0.8) and float(w[1, 9]) == pytest.approx(0.2)
 
 
+def test_widening_a_sharp_histogram_keeps_its_one_peak():
+    # a blur of about one bin: the three-bin kernel of that variance would
+    # put more on the two neighbours than on the bin, two peaks out of one
+    head = ScaleReadoutHead(2 * DIM, hidden=8, bins=257)
+    c, w = head.centers, head.bin_width
+    sharp = torch.softmax(-0.5 * ((c - 0.5) / (0.6 * w)) ** 2, -1)[None]
+    peak = int(sharp.argmax())
+    for delta in (0.25, 0.5, 0.75):
+        wide = head.widen(sharp, delta)
+        assert int(wide.argmax()) == peak
+        assert bool((wide[0, peak - 3 : peak].diff() > 0).all())
+        assert bool((wide[0, peak : peak + 4].diff() < 0).all())
+        reached = float(head.log_sigma(wide) - head.log_sigma(sharp))
+        assert reached == pytest.approx(delta, abs=0.01)
+
+
 def test_histogram_readout_loss_is_least_at_the_two_hot_target():
     centers = torch.linspace(-4.0, 4.0, 17)
     t = torch.tensor([[0.1, 1.25, float("nan")]])
