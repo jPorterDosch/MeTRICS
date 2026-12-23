@@ -158,9 +158,19 @@ class DepthFault(str, enum.Enum):
     SURFACE_HOLE = "surface_hole"  # no depth on a world-anchored region
     SURFACE_BIAS = "surface_bias"  # a world-anchored region's depth x a factor
     RANGE = "range"  # no depth beyond a distance, the whole clip
-    BOUNDARY = "boundary"  # the farther surface's depth beside a depth edge
+    BOUNDARY = "boundary"  # the depth across a depth edge, or between the two
     OUTLIER = "outlier"  # a few fed pixels read a depth from elsewhere
     SPECKLE = "speckle"  # per-pixel noise that grows with the depth
+
+
+class FaultPlacement(str, enum.Enum):
+    """Where the regions of the SURFACE faults stay over a clip. The regions
+    are drawn the same way under all three, so a single frame looks the
+    same; only what holds from one frame to the next differs."""
+
+    WORLD = "world"  # on the scene: it moves through the image with the camera
+    IMAGE = "image"  # on the image: the mask of one frame, on every frame
+    FRAME = "frame"  # nowhere: a new region on every frame
 
 
 class ScaleCarry(str, enum.Enum):
@@ -487,6 +497,9 @@ class TrainCondCfg:
     depth_fault_kinds: list[DepthFault] = field(
         default_factory=lambda: list(DepthFault)
     )
+    # Where the SURFACE regions stay over the clip. WORLD is the fault; IMAGE
+    # and FRAME are its controls, with the same regions on any one frame.
+    depth_fault_placement: FaultPlacement = FaultPlacement.WORLD
     # Output heads to fully unfreeze during fine-tuning, in BOTH injection
     # arms (the arms stay comparable because this knob is part of the hashed
     # manifest). The pretrained heads must be free to move for the output to
@@ -505,6 +518,7 @@ class TrainCondCfg:
         self.train_heads = [HeadType(h) for h in self.train_heads]
         self.depth_dropout_kinds = [DepthDropout(k) for k in self.depth_dropout_kinds]
         self.depth_fault_kinds = [DepthFault(k) for k in self.depth_fault_kinds]
+        self.depth_fault_placement = FaultPlacement(self.depth_fault_placement)
         if not 0.0 <= self.depth_fault_p <= 1.0:
             raise ValueError(
                 f"train.depth_fault_p must be in [0, 1], got {self.depth_fault_p}"

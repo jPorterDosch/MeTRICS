@@ -942,7 +942,10 @@ def train_loop(
             # training batches only, as the dropout below: validation is fed
             # the exact GT samples on every frame
             fault_depth(
-                batch, mcfg.train.depth_fault_p, mcfg.train.depth_fault_kinds
+                batch,
+                mcfg.train.depth_fault_p,
+                mcfg.train.depth_fault_kinds,
+                mcfg.train.depth_fault_placement,
             )
             # training batches only: validation keeps every frame fed
             withhold_depth(

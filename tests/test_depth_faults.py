@@ -9,7 +9,7 @@ import math
 import pytest
 import torch
 
-from streamvggt.depth_cond.config import DepthFault, TrainCondCfg
+from streamvggt.depth_cond.config import DepthFault, FaultPlacement, TrainCondCfg
 from streamvggt.depth_cond.faults import (
     RANGES,
     apply_faults,
@@ -97,6 +97,66 @@ def test_a_surface_region_stays_on_its_surface_as_the_camera_moves():
         columns = [m.nonzero()[:, 1].float().mean() for m in region if m.any()]
         moved |= len(columns) > 1 and float(columns[0] - columns[-1]) > 1.0
     assert moved  # and so not one place in the image
+
+
+def test_the_image_placement_keeps_one_frames_mask_on_every_frame():
+    torch.manual_seed(1)
+    world = surface_regions(_clip(slide=0.1), 0, FaultPlacement.WORLD)
+    torch.manual_seed(1)  # the same balls
+    image = surface_regions(_clip(slide=0.1), 0, FaultPlacement.IMAGE)
+    assert image and len(image) == len(world)
+    for fixed, moving in zip(image, world, strict=True):
+        assert bool(fixed.any())
+        assert bool((fixed == fixed[0]).all())  # one place in the image
+        # and it is the world region's mask on the frame the ball is drawn on
+        assert any(torch.equal(fixed[0], frame) for frame in moving)
+
+
+def test_the_frame_placement_draws_a_region_on_every_frame():
+    torch.manual_seed(1)
+    views = _clip(slide=0.1)
+    regions = surface_regions(views, 0, FaultPlacement.FRAME)
+    assert regions
+    limit = 2 * RANGES["radius"][1] * 2.0
+    for region in regions:
+        assert bool(region.flatten(1).any(dim=1).all())  # one on every frame
+        centres = []
+        for view, mask in zip(views, region, strict=True):
+            inside = view["pts3d"][0][mask]
+            # one ball on each frame
+            assert float(torch.cdist(inside, inside).max()) <= limit + 1e-4
+            centres.append(inside.mean(dim=0))
+        # but not the same ball from frame to frame
+        assert float(torch.cdist(torch.stack(centres), centres[0][None]).max()) > 0.2
+
+
+def test_the_placements_remove_a_like_share_of_a_frame():
+    # the controls are only controls if one frame looks the same under each
+    share = {}
+    for placement in FaultPlacement:
+        torch.manual_seed(11)
+        masks = []
+        for _ in range(60):
+            masks += surface_regions(_clip(slide=0.02), 0, placement)
+        share[placement] = float(torch.stack(masks).float().mean())
+    assert max(share.values()) < 1.5 * min(share.values())
+
+
+def test_a_frame_placed_bias_has_a_factor_for_every_frame():
+    torch.manual_seed(3)
+    views = _clip()
+    regions, RANGES["regions"] = RANGES["regions"], (1, 1)
+    try:
+        apply_faults(views, 0, [DepthFault.SURFACE_BIAS], FaultPlacement.FRAME)
+    finally:
+        RANGES["regions"] = regions
+    ratio = (_values(views) / _gt(views)).log()
+    factors = []
+    for t in range(S):
+        changed = ratio[t].abs() > 1e-6
+        assert float(ratio[t][changed].max() - ratio[t][changed].min()) < 1e-4
+        factors.append(float(ratio[t][changed].mean()))
+    assert max(factors) - min(factors) > 0.05
 
 
 def test_a_surface_hole_removes_the_region_and_nothing_else():
@@ -241,3 +301,9 @@ def test_the_fault_settings_are_checked():
     with pytest.raises(ValueError):
         TrainCondCfg(depth_fault_kinds=["bias"]).validate()
     assert math.isclose(TrainCondCfg().depth_fault_p, 0.0)
+    cfg = TrainCondCfg(depth_fault_placement="image")
+    cfg.validate()
+    assert cfg.depth_fault_placement is FaultPlacement.IMAGE
+    assert TrainCondCfg().depth_fault_placement is FaultPlacement.WORLD
+    with pytest.raises(ValueError):
+        TrainCondCfg(depth_fault_placement="sensor").validate()

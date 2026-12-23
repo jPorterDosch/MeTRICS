@@ -45,6 +45,15 @@ The strengths are drawn per clip from the ranges of RANGES. They are wide on
 purpose and not fitted to a sensor: the point is that the model meets every
 kind at many strengths, not that it meets one device.
 
+The SURFACE regions have two controls (FaultPlacement), for the question of
+whether it matters that they are attached to the scene. Both draw the same
+balls, so one frame looks the same under all three placements:
+
+  IMAGE   the mask a ball gives on the frame it is drawn on, on every frame:
+          attached to the image, as a dead part of a sensor
+  FRAME   a new ball on every frame, and a new SURFACE_BIAS factor with it:
+          attached to nothing
+
 A whole-clip bias of the fed depth is not a kind: with every measurement off
 by the same factor nothing in the input says so, and the target would only
 add noise to the scale.
@@ -58,7 +67,7 @@ import math
 
 import torch
 
-from .config import DepthFault
+from .config import DepthFault, FaultPlacement
 
 # What a faulty clip draws its strengths from, uniformly (integers included).
 # Only the OUTLIER numbers come from a paper; the rest are chosen wide and
@@ -111,32 +120,71 @@ def _depth(view: dict) -> torch.Tensor:
     return depth[..., 0] if depth.dim() == 4 else depth
 
 
-def surface_regions(views: list[dict], b: int) -> list[torch.Tensor]:
-    """[S, H, W] bool masks, one per region drawn for clip `b`: the pixels of
-    every frame whose world point lies in the region. Empty list for a clip
-    without a valid GT pixel."""
+def _ball(views: list[dict], b: int, t: int) -> tuple[torch.Tensor, float] | None:
+    """Centre (a world point) and radius of a ball drawn on frame `t` of clip
+    `b`: on a random GT pixel, the radius a share of the frame's median
+    depth. None for a frame without a valid GT pixel.
+
+    view['pts3d'] is in WORLD coordinates, one frame for the whole clip: the
+    dataset builds it from the GT depth, the intrinsics and the GT camera
+    pose (BaseMultiViewDataset.__getitem__, through
+    depthmap_to_absolute_camera_coordinates, whose name notwithstanding
+    applies the cam2world pose). So a centre taken on one frame is compared
+    with the points of any other frame as it is; no pose is applied here.
+    The regions are only as good as those poses."""
     device = views[0]["sparse_depth"].device
+    valid = _depth(views[t])[b] > 0
+    if not valid.any():
+        return None
+    spots = valid.nonzero()
+    y, x = spots[_integer(0, len(spots) - 1, device)]
+    radius = _uniform(*RANGES["radius"], device) * float(
+        _depth(views[t])[b][valid].median()
+    )
+    return views[t]["pts3d"][b, y, x], radius
+
+
+def _inside(view: dict, b: int, centre: torch.Tensor, radius: float) -> torch.Tensor:
+    """[H, W] bool: the GT pixels of `view` whose world point is in the ball."""
+    return ((view["pts3d"][b] - centre).norm(dim=-1) < radius) & (_depth(view)[b] > 0)
+
+
+def surface_regions(
+    views: list[dict], b: int, placement: FaultPlacement = FaultPlacement.WORLD
+) -> list[torch.Tensor]:
+    """[S, H, W] bool masks, one per region drawn for clip `b`.
+
+    WORLD  a ball drawn on a random frame: the pixels of every frame whose
+           world point lies in it
+    IMAGE  the same ball, but its mask on the frame it is drawn on is the
+           mask of every frame (where that frame has GT)
+    FRAME  a ball drawn anew on every frame, each for its own frame only
+
+    A frame without a valid GT pixel gives no ball: no region under WORLD and
+    IMAGE, an empty mask for that frame under FRAME."""
+    device = views[0]["sparse_depth"].device
+    S = len(views)
     regions = []
     for _ in range(_integer(*RANGES["regions"], device)):
-        t = _integer(0, len(views) - 1, device)
-        valid = _depth(views[t])[b] > 0
-        if not valid.any():
-            continue
-        spots = valid.nonzero()
-        y, x = spots[_integer(0, len(spots) - 1, device)]
-        centre = views[t]["pts3d"][b, y, x]
-        radius = _uniform(*RANGES["radius"], device) * float(
-            _depth(views[t])[b][valid].median()
-        )
-        regions.append(
-            torch.stack(
-                [
-                    ((v["pts3d"][b] - centre).norm(dim=-1) < radius)
-                    & (_depth(v)[b] > 0)
-                    for v in views
-                ]
-            )
-        )
+        if placement == FaultPlacement.FRAME:
+            balls = [_ball(views, b, t) for t in range(S)]
+            masks = [
+                torch.zeros_like(_depth(v)[b], dtype=torch.bool)
+                if ball is None
+                else _inside(v, b, *ball)
+                for v, ball in zip(views, balls)
+            ]
+        else:
+            t = _integer(0, S - 1, device)
+            ball = _ball(views, b, t)
+            if ball is None:
+                continue
+            if placement == FaultPlacement.IMAGE:
+                mask = _inside(views[t], b, *ball)
+                masks = [mask & (_depth(v)[b] > 0) for v in views]
+            else:
+                masks = [_inside(v, b, *ball) for v in views]
+        regions.append(torch.stack(masks))
     return regions
 
 
@@ -156,9 +204,15 @@ def _across_edge(depth: torch.Tensor, dy: int, dx: int) -> torch.Tensor:
     return out
 
 
-def apply_faults(views: list[dict], b: int, kinds: list[DepthFault]) -> None:
+def apply_faults(
+    views: list[dict],
+    b: int,
+    kinds: list[DepthFault],
+    placement: FaultPlacement = FaultPlacement.WORLD,
+) -> None:
     """Every fault of `kinds` on clip `b` of the batch, in place, strengths
-    drawn from RANGES. Removal first, then the values of what is left."""
+    drawn from RANGES. Removal first, then the values of what is left.
+    `placement` is where the SURFACE regions stay over the clip."""
     device = views[0]["sparse_depth"].device
     S = len(views)
     depth = torch.stack([v["sparse_depth"][b] for v in views]).clone()  # [S,H,W]
@@ -173,16 +227,19 @@ def apply_faults(views: list[dict], b: int, kinds: list[DepthFault]) -> None:
         )
 
     if DepthFault.SURFACE_HOLE in kinds:
-        for region in surface_regions(views, b):
+        for region in surface_regions(views, b, placement):
             fed &= ~region
     if DepthFault.RANGE in kinds and (gt > 0).any():
         reach = _quantile(gt[gt > 0], _uniform(*RANGES["range_quantile"], device))
         fed &= gt <= reach
 
     if DepthFault.SURFACE_BIAS in kinds:
-        for region in surface_regions(views, b):
-            log_factor = _uniform(*RANGES["surface_bias"], device)
-            depth = torch.where(region, depth * math.exp(log_factor), depth)
+        lo, hi = RANGES["surface_bias"]
+        # one factor per region, or per frame where the region is per frame
+        draws = S if placement == FaultPlacement.FRAME else 1
+        for region in surface_regions(views, b, placement):
+            log_factor = lo + (hi - lo) * torch.rand(draws, 1, 1, device=device)
+            depth = torch.where(region, depth * log_factor.exp().to(depth), depth)
     if DepthFault.BOUNDARY in kinds:
         shift = _integer(*RANGES["boundary_shift"], device)
         angle = _uniform(0.0, 2.0 * math.pi, device)
@@ -221,13 +278,19 @@ def apply_faults(views: list[dict], b: int, kinds: list[DepthFault]) -> None:
         view["sparse_depth_mask"][b] = fed[t]
 
 
-def fault_depth(views: list[dict], p: float, kinds: list[DepthFault]) -> int:
+def fault_depth(
+    views: list[dict],
+    p: float,
+    kinds: list[DepthFault],
+    placement: FaultPlacement = FaultPlacement.WORLD,
+) -> int:
     """With probability `p` per clip, corrupt its fed sparse depth with a
     random non-empty subset of `kinds` (each kind in with odds
-    RANGES["kind_odds"]). In place; returns the number of clips corrupted. The views' fed
-    tensors are replaced by copies first, so nothing shared with the GT is
-    written to."""
+    RANGES["kind_odds"]), the SURFACE regions placed by `placement`. In
+    place; returns the number of clips corrupted. The views' fed tensors are
+    replaced by copies first, so nothing shared with the GT is written to."""
     kinds = [DepthFault(k) for k in kinds]
+    placement = FaultPlacement(placement)
     if p <= 0 or not kinds or "sparse_depth" not in views[0]:
         return 0
     B = views[0]["sparse_depth"].shape[0]
@@ -243,5 +306,5 @@ def fault_depth(views: list[dict], p: float, kinds: list[DepthFault]) -> int:
         chosen = [k for k in kinds if float(torch.rand((), device=device)) < odds]
         if not chosen:
             chosen = [kinds[_integer(0, len(kinds) - 1, device)]]
-        apply_faults(views, b, chosen)
+        apply_faults(views, b, chosen, placement)
     return int(faulty.sum())

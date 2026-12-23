@@ -126,6 +126,12 @@
 # untouched. It changes what every arm is fed, so arms are compared at the
 # same FAULTS.
 #
+# PLACEMENT=<WORLD|IMAGE|FRAME> (unset: WORLD) is --train.depth-fault-placement,
+# where the surface regions of FAULTS stay over a clip: on the scene, on the
+# image, or redrawn on every frame. IMAGE and FRAME are the controls of WORLD:
+# the same regions on any one frame, so three runs of one arm that differ in
+# PLACEMENT only say whether it matters what a hole is attached to.
+#
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
 #   ACCUM=8 HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=12-14,16 ...   # the scale belief, against arm 7
@@ -291,6 +297,7 @@ if [ "$CLIP" != 16 ]; then
 fi
 [ -z "${OFFCENTRE:-}" ] || LONG+=(--train-dataset.aug-offcentre "$OFFCENTRE")
 [ -z "${FAULTS:-}" ] || LONG+=(--train.depth-fault-p "$FAULTS")
+[ -z "${PLACEMENT:-}" ] || LONG+=(--train.depth-fault-placement "$PLACEMENT")
 [ -z "${RAY_WEIGHT:-}" ] || LONG+=(--ray-head.weight "$RAY_WEIGHT")
 [ -z "${READOUT_WEIGHT:-}" ] || LONG+=(--scale-token.readout-weight "$READOUT_WEIGHT")
 # chunks only when there is more than one (a 17-frame clip would leave a
