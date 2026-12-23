@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Download the HAMMER RGB-D dataset (polarization-camera subset).
+Download the HAMMER RGB-D dataset (polarization camera and depth sensors).
 
 The official archive is a single ~170 GB zip:
 
@@ -34,6 +34,17 @@ which is 2 inodes per sequence (128 total) instead of the ~43k loose files
 the archive's member list would otherwise create -- enough to matter against
 a per-user Lustre inode quota. Members are STORED, so reads seek straight to
 the bytes and the pixel data is identical to the extracted layout.
+
+The three depth sensors are downloaded as well: the archive's
+polarization/depth_{d435,l515,tof}/ (active stereo, LiDAR and indirect
+time-of-flight, each already warped into the polarization camera, so
+pixel-aligned with rgb/ and _gt/), ~11 GB, into a second zip per sequence
+
+    <out>/sceneX_trajY_Z/sensors.zip    member: polarization/depth_d435/000000.png ...
+
+--rgb or --sensors downloads only the one. The two archives of a sequence have
+different names, so a run for one never touches the other's, and they may be
+given different --out directories.
 
 --extracted restores the original loose layout (sceneX_trajY_Z/polarization/
 ...), byte-identical to unzipping the official archive by hand, so
@@ -71,6 +82,9 @@ NEEDED_RE = re.compile(
     r"^scene[^/]+/polarization/(?:rgb|_gt|_pose)/[^/]+$"
     r"|^scene[^/]+/polarization/intrinsics\.txt$"
 )
+SENSORS = ("depth_d435", "depth_l515", "depth_tof")
+SENSOR_RE = re.compile(r"^scene[^/]+/polarization/(" + "|".join(SENSORS) + r")/[^/]+$")
+RGB_RE = re.compile(r"^(scene[^/]+)/polarization/rgb/([^/]+)\.png$")
 GAP_TOL = 1 << 20  # merge members into one request across gaps up to 1 MB
 TAIL_SLACK = 70000  # local header (30) + max name/extra fields, rounded up
 RETRIES = 5
@@ -189,6 +203,44 @@ def select_members(members):
     return needed
 
 
+def select_sensor_members(members):
+    """The sensor depth of every RGB frame, validated against the RGB frames.
+
+    A sensor frame with no RGB frame is left out (the archive has one:
+    scene2_traj2_1 has 200 depth_d435 frames for 199 of everything else); an
+    RGB frame with a sensor missing aborts.
+    """
+    frames = {}  # seq -> RGB frame names
+    for m in members:
+        match = RGB_RE.match(m.name)
+        if match:
+            frames.setdefault(match.group(1), set()).add(match.group(2))
+    if len(frames) != EXPECTED_NUM_SEQUENCES:
+        raise RuntimeError(
+            f"expected {EXPECTED_NUM_SEQUENCES} sequences in the archive, "
+            f"found {len(frames)}; changed upstream archive?"
+        )
+    needed, seen = [], {}  # seen: (seq, sensor) -> frame names
+    for m in members:
+        match = SENSOR_RE.match(m.name)
+        if not match:
+            continue
+        seq, frame = m.name.split("/", 1)[0], osp.splitext(osp.basename(m.name))[0]
+        if frame not in frames[seq]:
+            continue
+        seen.setdefault((seq, match.group(1)), set()).add(frame)
+        needed.append(m)
+    for seq, want in sorted(frames.items()):
+        for sensor in SENSORS:
+            lost = want - seen.get((seq, sensor), set())
+            if lost:
+                raise RuntimeError(
+                    f"{seq}: {len(lost)} RGB frames have no {sensor} in the "
+                    f"archive, e.g. {sorted(lost)[:3]}"
+                )
+    return needed
+
+
 def build_groups(members, archive_end, chunk_bytes):
     """Coalesce members (sorted by offset) into few large byte-range requests."""
     members = sorted(members, key=lambda m: m.lho)
@@ -264,8 +316,9 @@ class SequenceZipRouter:
     skips every sequence whose final zip already exists.
     """
 
-    def __init__(self, out_root, remaining):
+    def __init__(self, out_root, remaining, archive):
         self.out_root = out_root
+        self.archive = archive  # file name of a sequence's zip
         self.remaining = dict(remaining)  # seq -> members still expected
         self.writers = {}
         self.done = []
@@ -275,7 +328,7 @@ class SequenceZipRouter:
         writer = self.writers.get(seq)
         if writer is None:
             os.makedirs(osp.join(self.out_root, seq), exist_ok=True)
-            writer = SceneZipWriter(osp.join(self.out_root, seq, "frames.zip"))
+            writer = SceneZipWriter(osp.join(self.out_root, seq, self.archive))
             self.writers[seq] = writer
         writer.writestr(relname, content)
         self.remaining[seq] -= 1
@@ -299,7 +352,7 @@ class SequenceZipRouter:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Download HAMMER (RGB subset).")
+    parser = argparse.ArgumentParser(description="Download HAMMER (RGB subset and sensor depth).")
     parser.add_argument(
         "--out",
         default="/lustre/isaac24/proj/UTK0516/metrics_data/hammer",
@@ -318,14 +371,34 @@ def main():
         help="write loose per-frame files instead of one frames.zip per "
         "sequence (the original layout; ~43k inodes instead of 128)",
     )
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument(
+        "--rgb",
+        action="store_true",
+        help="only the RGB subset (frames.zip): rgb, ground truth, poses",
+    )
+    only.add_argument(
+        "--sensors",
+        action="store_true",
+        help="only the three sensor depth maps of the polarization camera "
+        "(sensors.zip)",
+    )
     args = parser.parse_args()
 
     members, archive_end = read_central_directory(args.url)
-    needed = select_members(members)
+    if not args.sensors:
+        download(args, archive_end, select_members(members), "frames.zip")
+    if not args.rgb:
+        download(args, archive_end, select_sensor_members(members), "sensors.zip")
+
+
+def download(args, archive_end, needed, archive):
+    """Fetch `needed` into one `archive` per sequence (or loose files) and
+    check the result on disk."""
     total_bytes = sum(m.usize for m in needed)
     print(
-        f"selected {len(needed)} members "
-        f"({total_bytes / 1e9:.1f} GB uncompressed) out of {len(members)}"
+        f"{archive}: selected {len(needed)} members "
+        f"({total_bytes / 1e9:.1f} GB uncompressed)"
     )
 
     os.makedirs(args.out, exist_ok=True)
@@ -345,7 +418,7 @@ def main():
         done_seqs = {
             seq
             for seq in {member_seq_and_relname(m)[0] for m in needed}
-            if osp.isfile(osp.join(args.out, seq, "frames.zip"))
+            if osp.isfile(osp.join(args.out, seq, archive))
         }
         todo = [m for m in needed if member_seq_and_relname(m)[0] not in done_seqs]
         if done_seqs:
@@ -359,7 +432,7 @@ def main():
         for m in todo:
             seq = member_seq_and_relname(m)[0]
             remaining[seq] = remaining.get(seq, 0) + 1
-        router = SequenceZipRouter(args.out, remaining)
+        router = SequenceZipRouter(args.out, remaining, archive)
 
     groups = build_groups(todo, archive_end, args.chunk_mb << 20)
     fetch_bytes = sum(g["fetch_end"] - g["start"] + 1 for g in groups)
@@ -401,7 +474,7 @@ def main():
             expected.setdefault(seq, {})[relname] = m.usize
         missing = []
         for seq, want in sorted(expected.items()):
-            zpath = osp.join(args.out, seq, "frames.zip")
+            zpath = osp.join(args.out, seq, archive)
             if not osp.isfile(zpath):
                 missing.append(zpath)
                 continue
@@ -418,7 +491,7 @@ def main():
             f"e.g. {missing[:3]}"
         )
     n_seqs = len([d for d in os.listdir(args.out) if d.startswith("scene")])
-    layout = "extracted" if args.extracted else "one frames.zip per sequence"
+    layout = "extracted" if args.extracted else f"one {archive} per sequence"
     print(
         f"HAMMER download successful: {n_seqs} sequences, "
         f"{len(needed)} files, {total_bytes / 1e9:.1f} GB in {args.out} ({layout})"
