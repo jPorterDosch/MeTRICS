@@ -17,7 +17,7 @@ changes the protocol.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -153,6 +153,21 @@ SPECS: dict[str, BenchSpec] = {
         True,
         base="bonn",
     ),
+    # Not VDA's: HAMMER's object sequences as 128-frame clips, each frame with
+    # the depth its three real sensors recorded beside the rendered GT
+    # (datasets_preprocess/export_hammer_bench.py). One manifest for both
+    # roles, whole frame, every clip scored in full.
+    "hammer": BenchSpec(
+        "hammer",
+        "hammer/hammer_video.json",
+        10.0,
+        (0, 832, 0, 1088),
+        128,
+        True,
+        tae_json="hammer/hammer_video.json",
+        tae_scenes=1000,  # no cap: every clip of the manifest
+        tae_range=(0, 128),
+    ),
 }
 
 
@@ -163,6 +178,9 @@ class Frame:
     factor: float
     K: np.ndarray | None = None  # 3x3 (VDA writes the 4x4 intrinsic_depth.txt)
     pose: np.ndarray | None = None  # 4x4 cam2world
+    # depth a real sensor recorded for this frame, by sensor name: on the GT's
+    # pixel grid and in its unit (HAMMER only)
+    sensors: dict[str, Path] = field(default_factory=dict)
 
 
 @dataclass
@@ -234,6 +252,7 @@ def load_manifest(
                     float(fr["factor"]),
                     _as_K3(fr["K"]) if "K" in fr else None,
                     np.asarray(fr["pose"], dtype=np.float64) if "pose" in fr else None,
+                    {k: ds_root / v for k, v in fr.get("sensors", {}).items()},
                 )
                 for fr in frames
             ],
@@ -253,22 +272,28 @@ def crop_slices(crop: tuple[int, int, int, int]) -> tuple[slice, slice]:
     return slice(a, b), slice(c, d)
 
 
-def read_gt(frame: Frame, crop: tuple[int, int, int, int]) -> np.ndarray:
-    """GT depth in metres, cropped as VDA's eval crops it; 0 where the sensor
-    has no value (VDA's get_gt maps 0 -> -1, and its valid mask is gt > 1e-3
-    either way)."""
-    raw = cv2.imread(str(frame.depth), cv2.IMREAD_UNCHANGED)
+def read_depth(
+    path: Path, factor: float, crop: tuple[int, int, int, int]
+) -> np.ndarray:
+    """A depth png in metres, cropped as VDA's eval crops the GT; 0 where it
+    has no value."""
+    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     if raw is None:
-        raise FileNotFoundError(f"cannot read GT depth {frame.depth}")
+        raise FileNotFoundError(f"cannot read depth {path}")
     if raw.ndim != 2:
-        raise ValueError(
-            f"{frame.depth}: expected a single-channel depth png, got {raw.shape}"
-        )
-    depth = raw.astype(np.float64) / frame.factor
+        raise ValueError(f"{path}: expected a single-channel depth png, got {raw.shape}")
+    depth = raw.astype(np.float64) / factor
     ys, xs = crop_slices(crop)
     depth = depth[ys, xs]
     depth[~np.isfinite(depth)] = 0.0
     return depth.astype(np.float32)
+
+
+def read_gt(frame: Frame, crop: tuple[int, int, int, int]) -> np.ndarray:
+    """GT depth in metres, cropped as VDA's eval crops it; 0 where the sensor
+    has no value (VDA's get_gt maps 0 -> -1, and its valid mask is gt > 1e-3
+    either way)."""
+    return read_depth(frame.depth, frame.factor, crop)
 
 
 def gt_stack(seq: Sequence, spec: BenchSpec) -> np.ndarray:
@@ -415,6 +440,40 @@ def build_views(
             )
         views.append(view)
     return views
+
+
+def attach_sensor_depth(
+    views: list[dict], seq: Sequence, spec: BenchSpec, sensor: str
+) -> None:
+    """Give every view of build_views the depth that `sensor` recorded for its
+    frame as the sparse depth, in place of a draw from the GT: every pixel the
+    sensor has a value for, at the value it has, errors and holes included.
+
+    The map goes onto the model grid exactly as build_views puts the GT there
+    (same canvas for a whole-frame input, same nearest-exact resize, same
+    valid range), so a sensor pixel conditions the RGB pixel it was measured
+    at."""
+    for view, fr in zip(views, seq.frames, strict=True):
+        if sensor not in fr.sensors:
+            raise KeyError(
+                f"{seq.dataset}/{seq.name}: no {sensor!r} sensor depth for "
+                f"{fr.image.name} (the manifest has {sorted(fr.sensors)})"
+            )
+        src = read_depth(fr.sensors[sensor], fr.factor, spec.crop)
+        box = view.get("gt_box")
+        if box is not None:
+            top, left, Hf, Wf = box
+            H, W = src.shape
+            canvas = np.zeros((Hf, Wf), dtype=src.dtype)
+            canvas[top : top + H, left : left + W] = src
+            src = canvas
+        h, w = view["depthmap"].shape[-2:]
+        depth = cv2.resize(src, (w, h), interpolation=cv2.INTER_NEAREST_EXACT)
+        valid = np.isfinite(depth) & (depth > 1e-3) & (depth < spec.max_depth)
+        depth = np.where(valid, depth, 0.0).astype(np.float32)
+        device = view["depthmap"].device
+        view["sparse_depth"] = torch.from_numpy(depth)[None].to(device)
+        view["sparse_depth_mask"] = torch.from_numpy(valid)[None].to(device)
 
 
 def load_rgb(

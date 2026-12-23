@@ -120,6 +120,13 @@ GT-valid pixel is scored, fed or not: the same pixels at every density,
 schedule and noise. per_frame.csv records what each frame was really given
 (fed_share, fed_corrupted; summary `feed`).
 
+--dataset hammer takes the clips from HAMMER instead (128 frames each, built
+by datasets_preprocess/export_hammer_bench.py), and --sensor d435|l515|tof
+then feeds what that real sensor recorded, on every pixel it has a value
+for, in place of a draw from the GT: its holes, bias and outliers are the
+feed. A curve's schedule withholds whole frames of it as before, and the
+score is against the rendered GT as before.
+
 Summary and figures are computed from per_frame.csv's rows, so a finished
 run is redrawn without a GPU (after a change to a statistic or a plot):
 
@@ -162,6 +169,7 @@ from eval.scale_belief import retention, return_errors  # noqa: E402
 from eval.streaming_window import stream_depth  # noqa: E402
 from eval.vda_benchmark import (  # noqa: E402
     SPECS,
+    attach_sensor_depth,
     gt_stack,
     load_manifest,
     model_to_gt,
@@ -180,6 +188,8 @@ class Feed:
 
     density: float = DENSITY  # share of pixels in the TUBE_MASK draw
     noise: tuple[str, ...] = ()  # eval.depth_noise corruptions, in order
+    # the recorded depth of this sensor instead of the draw (density unused)
+    sensor: str | None = None
 
 
 FEED = Feed()
@@ -805,7 +815,13 @@ def _clip(seq, spec, bench, device, tae: bool = True):
     # the benchmark's own draw for this clip (tag and seed as its scoring), so
     # every curve sees the same fed pixels
     tag = f"{spec.name}/tae/{seq.name}" if tae else f"{spec.name}/{seq.name}"
-    attach_sparse_depth(views, FEED.density, tag, bench.patch_size, bench.seed, device)
+    if FEED.sensor is None:
+        attach_sparse_depth(
+            views, FEED.density, tag, bench.patch_size, bench.seed, device
+        )
+    else:
+        # what the sensor recorded for the clip: the same for every curve
+        attach_sensor_depth(views, seq, spec, FEED.sensor)
     depth, fed = _sparse_arrays(views)
     if FEED.noise:
         # the measurements only: the GT, and so the scored pixels, are as they
@@ -2260,6 +2276,18 @@ def main() -> None:
         help="share of pixels in every clip's sparse-depth draw (spatial sparsity)",
     )
     ap.add_argument(
+        "--dataset",
+        default=DATASET,
+        choices=sorted(name for name, spec in SPECS.items() if spec.tae_json),
+        help="benchmark set the clips are taken from",
+    )
+    ap.add_argument(
+        "--sensor",
+        default=None,
+        help="feed the depth this sensor recorded (hammer: d435, l515, tof) "
+        "instead of a sparse draw from the GT; --density is then unused",
+    )
+    ap.add_argument(
         "--sigma-probe",
         type=float,
         nargs="*",
@@ -2290,15 +2318,21 @@ def main() -> None:
         raise ValueError(f"--density must be in (0, 1], got {args.density}")
     for text in args.noise:
         parse_noise(text)  # refused here, not after the models load
-    FEED.density, FEED.noise = args.density, tuple(args.noise)
+    FEED.density, FEED.noise, FEED.sensor = args.density, tuple(args.noise), args.sensor
 
     bench = BenchmarkCfg()
-    spec = SPECS[DATASET]
+    spec = SPECS[args.dataset]
     # dropout / step / sine / jitter: the 192-frame TAE clips; splice: the
     # 90-frame main clips, two to a stream
     seqs = load_manifest(
         bench.root, spec, tae=args.experiment not in ("splice", "cut"), tae_slice=False
     )
+    if args.sensor is not None and args.sensor not in seqs[0].frames[0].sensors:
+        # refused here, not after the models load
+        raise ValueError(
+            f"--sensor {args.sensor}: {args.dataset} has "
+            f"{sorted(seqs[0].frames[0].sensors) or 'no sensor depth'}"
+        )
     if args.max_clips:
         seqs = seqs[: args.max_clips]
     if args.experiment in ("splice", "cut") and len(seqs) < 2:
@@ -2338,7 +2372,7 @@ def main() -> None:
         w.writerows(rows)
     record = {
         "experiment": args.experiment,
-        "dataset": DATASET,
+        "dataset": args.dataset,
         "clips": len(seqs),
         "window": args.window,
         "density": args.density,
