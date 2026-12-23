@@ -12,7 +12,7 @@
 #SBATCH --output=/nfs/home/jdosch1/brown-visual-computing/MeTRICS/logs/all_ds_scaletok_%A_%a.out
 #SBATCH --error=/nfs/home/jdosch1/brown-visual-computing/MeTRICS/logs/all_ds_scaletok_%A_%a.out
 # =============================================================================
-# Scale-token ablation on the five-dataset mixture, after the depth-dropout
+# Scale-token ablation on the six-dataset mixture, after the depth-dropout
 # drift run showed every depth-conditioned model losing its metric scale
 # within ~30 frames of a dropout: median |log s| at frame 191 of 0.35 (tube
 # run 50e636145fa9afbb) and 0.39 (conv-stem 960e8e2d2bc2b5cc), worse than the
@@ -92,7 +92,7 @@
 # Little is lost: its runs are short (6,010 16-frame clips in 186 scenes,
 # about 32 start frames a scene). So CLIP > 32 implies HIGHRES=0; the 16-frame
 # controls of a long-clip arm set it
-# too, so that the two train on the same datasets. The other four
+# too, so that the two train on the same datasets. The other five
 # datasets keep their epoch sizes. Scenes with a clip of 128 frames at stride
 # 1 (2026-12-18, jobs 6802086-89, eval_jd/clip_length_2026-12-18): ScanNet
 # 1199, ARKitScenes low-res 4135, TartanAir 369, ScanNet++ 143 (228 at 16).
@@ -125,6 +125,9 @@
 # range limit, depth-edge errors, outliers, speckle), the ground truth
 # untouched. It changes what every arm is fed, so arms are compared at the
 # same FAULTS.
+#
+# Virtual KITTI 2 is in every training mixture, with TartanAir's share of an
+# epoch: driving scenes, the only ones in the mixture.
 #
 # PLACEMENT=<WORLD|IMAGE|FRAME> (unset: WORLD) is --train.depth-fault-placement,
 # where the surface regions of FAULTS stay over a clip: on the scene, on the
@@ -278,6 +281,7 @@ DATA=/lustre/isaac24/proj/UTK0516/metrics_data/processed
 # load, so reading ScanNet++ from $DATA silently trains on the old selection.
 REBUILT="${REBUILT:-/lustre/isaac24/proj/UTK0516/metrics_data/processed_jd}"
 ARKIT_OUT="${ARKIT_OUT:-$REBUILT}"
+VKITTI_ROOT="${VKITTI_ROOT:-/lustre/isaac24/proj/UTK0516/metrics_data/vkitti2/processed_vkitti}"
 # its own group: four arms, one ladder
 EXP_GROUP=metric_scale_token_sweep
 CKPT_DIR="${CKPT_DIR:-/lustre/isaac24/proj/UTK0516/metrics_data/checkpoints_jd}"
@@ -288,7 +292,7 @@ BENCH_ARGS=()
 [ "$BENCH" = 1 ] && BENCH_ARGS=(--bench.enabled --bench.root "$BENCH_ROOT")
 mkdir -p "$CKPT_DIR" "$REPO/logs"
 
-# overrides of the 16-frame, five-dataset recipe in the command below (the
+# overrides of the 16-frame, six-dataset recipe in the command below (the
 # last occurrence of a flag wins)
 LONG=()
 if [ "$CLIP" != 16 ]; then
@@ -305,14 +309,16 @@ fi
 [ "$CLIP" -le 16 ] || LONG+=(--train.bptt-chunk 16)
 EPOCH=($((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((750 * 16 / CLIP)))
 if [ "$HIGHRES" = 1 ]; then
-    LONG+=(--train-dataset.epoch-size "${EPOCH[@]}" $((375 * 16 / CLIP)))
+    LONG+=(--train-dataset.epoch-size "${EPOCH[@]}" $((375 * 16 / CLIP)) $((1125 * 16 / CLIP)))
 else
     LONG+=(--train-dataset.root "$REBUILT/processed_scannetpp" "$DATA/processed_tartanair"
                                 "$DATA/processed_scannet" "$ARKIT_OUT/processed_arkitscenes"
-           --train-dataset.dataset SCANNETPP TARTANAIR SCANNET ARKITSCENES_LOWRES
-           --train-dataset.stride-range 1 1 1 1 1 1 1 1
-           --train-dataset.epoch-size "${EPOCH[@]}"
-           --train-dataset.highres-root None None None "$ARKIT_OUT/processed_arkitscenes_highres")
+                                "$VKITTI_ROOT"
+           --train-dataset.dataset SCANNETPP TARTANAIR SCANNET ARKITSCENES_LOWRES VKITTI2
+           --train-dataset.stride-range 1 1 1 1 1 1 1 1 1 1
+           --train-dataset.epoch-size "${EPOCH[@]}" $((1125 * 16 / CLIP))
+           --train-dataset.highres-root None None None "$ARKIT_OUT/processed_arkitscenes_highres"
+                                        None)
 fi
 
 # environment identical to train_all_datasets.sh (see its comments)
@@ -374,12 +380,13 @@ for i in "${ARMS[@]}"; do
                              "$DATA/processed_scannet" \
                              "$ARKIT_OUT/processed_arkitscenes" \
                              "$ARKIT_OUT/processed_arkitscenes_highres" \
+                             "$VKITTI_ROOT" \
         --train-dataset.dataset SCANNETPP TARTANAIR SCANNET \
-                                ARKITSCENES_LOWRES ARKITSCENES_HIGHRES \
-        --train-dataset.stride-range 1 1 1 1 1 1 1 1 1 1 \
-        --train-dataset.epoch-size 1125 1125 1125 750 375 \
+                                ARKITSCENES_LOWRES ARKITSCENES_HIGHRES VKITTI2 \
+        --train-dataset.stride-range 1 1 1 1 1 1 1 1 1 1 1 1 \
+        --train-dataset.epoch-size 1125 1125 1125 750 375 1125 \
         --train-dataset.highres-root None None None \
-                                     "$ARKIT_OUT/processed_arkitscenes_highres" None \
+                                     "$ARKIT_OUT/processed_arkitscenes_highres" None None \
         --train-dataset.scannet-official-split train \
         --val-dataset.root "$DATA/processed_scannet" \
                            "$ARKIT_OUT/processed_arkitscenes" \

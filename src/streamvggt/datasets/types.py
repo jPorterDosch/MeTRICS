@@ -30,6 +30,9 @@ class DatasetName(str, enum.Enum):
     SCANNETPP = "scannetpp"
     TARTANAIR = "tartanair"
     HYPERSIM = "hypersim"
+    # Virtual KITTI 2 ships no split and all of it is used for training, so
+    # its loader rejects Split.TEST too.
+    VKITTI2 = "vkitti2"
 
 
 class TransformName(str, enum.Enum):
