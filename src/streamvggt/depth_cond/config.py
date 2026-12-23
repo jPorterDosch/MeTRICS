@@ -151,6 +151,18 @@ class DepthDropout(str, enum.Enum):
     PERIODIC = "periodic"  # one or two fed frames every few, from a random offset
 
 
+class DepthFault(str, enum.Enum):
+    """A sensor fault in the fed sparse depth of a training clip
+    (faults.fault_depth), named by what it is attached to."""
+
+    SURFACE_HOLE = "surface_hole"  # no depth on a world-anchored region
+    SURFACE_BIAS = "surface_bias"  # a world-anchored region's depth x a factor
+    RANGE = "range"  # no depth beyond a distance, the whole clip
+    BOUNDARY = "boundary"  # the farther surface's depth beside a depth edge
+    OUTLIER = "outlier"  # a few fed pixels read a depth from elsewhere
+    SPECKLE = "speckle"  # per-pixel noise that grows with the depth
+
+
 class ScaleCarry(str, enum.Enum):
     """What a recurrent scale token hands to the next frame."""
 
@@ -466,6 +478,15 @@ class TrainCondCfg:
     # Relative frequency of each entry of depth_dropout_kinds among the cut
     # clips (need not sum to 1); None: uniform.
     depth_dropout_weights: list[float] | None = None
+    # Probability that a training clip's fed sparse depth carries sensor
+    # faults (faults.fault_depth; training batches only, drawn before the
+    # dropout and independently of it), and the kinds such a clip draws a
+    # random non-empty subset of. The GT and the oracle scale are untouched.
+    # The SURFACE kinds need the datasets' world points (view['pts3d']).
+    depth_fault_p: float = 0.0
+    depth_fault_kinds: list[DepthFault] = field(
+        default_factory=lambda: list(DepthFault)
+    )
     # Output heads to fully unfreeze during fine-tuning, in BOTH injection
     # arms (the arms stay comparable because this knob is part of the hashed
     # manifest). The pretrained heads must be free to move for the output to
@@ -483,6 +504,13 @@ class TrainCondCfg:
     def validate(self) -> None:
         self.train_heads = [HeadType(h) for h in self.train_heads]
         self.depth_dropout_kinds = [DepthDropout(k) for k in self.depth_dropout_kinds]
+        self.depth_fault_kinds = [DepthFault(k) for k in self.depth_fault_kinds]
+        if not 0.0 <= self.depth_fault_p <= 1.0:
+            raise ValueError(
+                f"train.depth_fault_p must be in [0, 1], got {self.depth_fault_p}"
+            )
+        if self.depth_fault_p > 0 and not self.depth_fault_kinds:
+            raise ValueError("train.depth_fault_kinds must name at least one kind")
         if not self.depth_dropout_kinds:
             raise ValueError("train.depth_dropout_kinds must name at least one kind")
         w = self.depth_dropout_weights

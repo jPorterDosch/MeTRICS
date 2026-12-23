@@ -1,0 +1,220 @@
+"""Sensor faults in the fed depth of a training clip (depth_cond/faults.py).
+
+The scene of these tests: a wall 2 m away with a square object 1 m away in
+front of it, seen by a camera that slides sideways over the clip.
+"""
+
+import math
+
+import pytest
+import torch
+
+from streamvggt.depth_cond.config import DepthFault, TrainCondCfg
+from streamvggt.depth_cond.faults import (
+    RANGES,
+    apply_faults,
+    fault_depth,
+    surface_regions,
+)
+
+S, H, W, FOCAL = 6, 48, 64, 40.0
+
+
+def _clip(batch: int = 1, slide: float = 0.05) -> list[dict]:
+    """Views of the scene, fed on every GT pixel."""
+    v, u = torch.meshgrid(
+        torch.arange(H, dtype=torch.float32),
+        torch.arange(W, dtype=torch.float32),
+        indexing="ij",
+    )
+    views = []
+    for t in range(S):
+        camera_x = slide * t
+        depth = torch.full((H, W), 2.0)
+        # the object is fixed in the world, so it moves left in the image
+        left = 30 - round(camera_x * FOCAL / 1.0)
+        depth[16:32, left : left + 16] = 1.0
+        points = torch.stack(
+            [(u - W / 2) / FOCAL * depth + camera_x, (v - H / 2) / FOCAL * depth, depth],
+            dim=-1,
+        )
+        views.append(
+            {
+                "depthmap": depth.expand(batch, H, W).clone(),
+                "pts3d": points.expand(batch, H, W, 3).clone(),
+                "sparse_depth": depth.expand(batch, H, W).clone(),
+                "sparse_depth_mask": torch.ones(batch, H, W, dtype=torch.bool),
+            }
+        )
+    return views
+
+
+def _fed(views):
+    return torch.stack([v["sparse_depth_mask"][0] for v in views])
+
+
+def _values(views):
+    return torch.stack([v["sparse_depth"][0] for v in views])
+
+
+def _gt(views):
+    return torch.stack([v["depthmap"][0] for v in views])
+
+
+def test_no_fault_without_a_probability():
+    views = _clip()
+    before = _values(views).clone()
+    assert fault_depth(views, 0.0, list(DepthFault)) == 0
+    assert torch.equal(_values(views), before) and bool(_fed(views).all())
+
+
+def test_faults_only_remove_or_change_fed_depth_and_leave_the_gt():
+    torch.manual_seed(0)
+    views = _clip(batch=4)
+    gt = [v["depthmap"].clone() for v in views]
+    points = [v["pts3d"].clone() for v in views]
+    assert fault_depth(views, 1.0, list(DepthFault)) == 4
+    for view, g, p in zip(views, gt, points, strict=True):
+        assert torch.equal(view["depthmap"], g) and torch.equal(view["pts3d"], p)
+        # nothing is fed outside the mask
+        assert float(view["sparse_depth"][~view["sparse_depth_mask"]].abs().sum()) == 0
+        assert bool((view["sparse_depth"][view["sparse_depth_mask"]] > 0).all())
+    changed = torch.stack([v["sparse_depth"] for v in views]) != torch.stack(gt)
+    assert bool(changed.any())
+
+
+def test_a_surface_region_stays_on_its_surface_as_the_camera_moves():
+    torch.manual_seed(1)
+    views = _clip(slide=0.1)
+    regions = surface_regions(views, 0)
+    assert regions
+    limit = 2 * RANGES["radius"][1] * 2.0  # a ball's diameter at the largest radius
+    moved = False
+    for region in regions:
+        inside = torch.cat([v["pts3d"][0][m] for v, m in zip(views, region, strict=True)])
+        # one ball in the world, whatever the frame
+        assert float(torch.cdist(inside, inside).max()) <= limit + 1e-4
+        columns = [m.nonzero()[:, 1].float().mean() for m in region if m.any()]
+        moved |= len(columns) > 1 and float(columns[0] - columns[-1]) > 1.0
+    assert moved  # and so not one place in the image
+
+
+def test_a_surface_hole_removes_the_region_and_nothing_else():
+    torch.manual_seed(2)
+    views = _clip()
+    apply_faults(views, 0, [DepthFault.SURFACE_HOLE])
+    fed, values, gt = _fed(views), _values(views), _gt(views)
+    assert bool((~fed).any()) and bool(fed.any())
+    assert torch.equal(values[fed], gt[fed])  # what is left is exact
+
+
+def test_a_surface_bias_scales_the_region_by_one_factor():
+    torch.manual_seed(3)
+    views = _clip()
+    # one region, so that the changed pixels carry one factor
+    regions, RANGES["regions"] = RANGES["regions"], (1, 1)
+    try:
+        apply_faults(views, 0, [DepthFault.SURFACE_BIAS])
+    finally:
+        RANGES["regions"] = regions
+    ratio = (_values(views) / _gt(views)).log()
+    changed = ratio.abs() > 1e-6
+    assert bool(_fed(views).all()) and bool(changed.any())
+    lo, hi = RANGES["surface_bias"]
+    assert lo - 1e-4 <= float(ratio[changed].abs().min())
+    assert float(ratio[changed].abs().max()) <= hi + 1e-4
+    assert float(ratio[changed].max() - ratio[changed].min()) < 1e-4
+
+
+def test_the_range_limit_removes_the_far_depth_on_every_frame():
+    torch.manual_seed(4)
+    # a floor that runs from 1 m to 4 m up the image, the same on every frame
+    depth = torch.linspace(4.0, 1.0, H)[:, None].expand(H, W)
+    views = [
+        {
+            "depthmap": depth[None].clone(),
+            "sparse_depth": depth[None].clone(),
+            "sparse_depth_mask": torch.ones(1, H, W, dtype=torch.bool),
+        }
+        for _ in range(S)
+    ]
+    apply_faults(views, 0, [DepthFault.RANGE])
+    fed, gt = _fed(views), _gt(views)
+    removed = float((~fed).float().mean())
+    lo, hi = RANGES["range_quantile"]
+    assert 1 - hi - 0.05 <= removed <= 1 - lo + 0.05
+    assert float(gt[fed].max()) < float(gt[~fed].min())  # one distance decides
+    assert all(torch.equal(m, fed[0]) for m in fed)  # on every frame
+    assert torch.equal(_values(views)[fed], gt[fed])  # the near depth is exact
+    assert torch.equal(_gt(views)[0], depth)  # and the far GT is still there
+
+
+def test_boundary_errors_sit_on_the_near_side_of_a_depth_edge():
+    torch.manual_seed(5)
+    views = _clip()
+    apply_faults(views, 0, [DepthFault.BOUNDARY])
+    values, gt = _values(views), _gt(views)
+    changed = values != gt
+    assert bool(changed.any()) and bool(_fed(views).all())
+    assert bool((gt[changed] == 1.0).all())  # the object reads the wall
+    assert bool((values[changed] > 1.0).all()) and bool((values[changed] <= 2.0).all())
+    reach = RANGES["boundary_shift"][1]
+    for t in range(S):
+        rows, columns = changed[t].nonzero().unbind(1)
+        wall = (gt[t] == 2.0).float()[None, None]
+        near_wall = torch.nn.functional.max_pool2d(wall, 2 * reach + 1, 1, reach)[0, 0]
+        assert bool((near_wall[rows, columns] == 1).all())
+
+
+def test_outliers_are_few_and_from_the_frame():
+    torch.manual_seed(6)
+    views = _clip()
+    apply_faults(views, 0, [DepthFault.OUTLIER])
+    values, gt = _values(views), _gt(views)
+    changed = values != gt
+    assert float(changed.float().mean()) <= RANGES["outlier_fraction"][1] + 0.01
+    assert bool((values >= 1.0).all()) and bool((values <= 2.0).all())
+
+
+def test_speckle_grows_with_the_depth():
+    torch.manual_seed(7)
+    views = _clip()
+    apply_faults(views, 0, [DepthFault.SPECKLE])
+    error = (_values(views) / _gt(views)).log()
+    gt = _gt(views)
+    near, far = error[gt == 1.0].std(), error[gt == 2.0].std()
+    assert float(far) > 1.5 * float(near) > 0
+    assert float(far) <= RANGES["speckle"][1] * 1.2
+    assert abs(float(error.mean())) < 0.01
+
+
+def test_the_surface_faults_need_world_points():
+    views = _clip()
+    for view in views:
+        del view["pts3d"]
+    with pytest.raises(ValueError, match="pts3d"):
+        apply_faults(views, 0, [DepthFault.SURFACE_HOLE])
+    apply_faults(views, 0, [DepthFault.RANGE, DepthFault.OUTLIER])  # these do not
+
+
+def test_a_faulty_clip_leaves_the_others_of_its_batch_alone():
+    torch.manual_seed(8)
+    views = _clip(batch=8)
+    clean = [v["sparse_depth"].clone() for v in views]
+    count = fault_depth(views, 0.5, list(DepthFault))
+    assert 0 < count < 8
+    touched = torch.stack(
+        [(v["sparse_depth"] != c).flatten(1).any(1) for v, c in zip(views, clean, strict=True)]
+    ).any(0)
+    assert int(touched.sum()) <= count
+
+
+def test_the_fault_settings_are_checked():
+    TrainCondCfg(depth_fault_p=0.5, depth_fault_kinds=["range", "outlier"]).validate()
+    with pytest.raises(ValueError):
+        TrainCondCfg(depth_fault_p=1.5).validate()
+    with pytest.raises(ValueError):
+        TrainCondCfg(depth_fault_p=0.5, depth_fault_kinds=[]).validate()
+    with pytest.raises(ValueError):
+        TrainCondCfg(depth_fault_kinds=["bias"]).validate()
+    assert math.isclose(TrainCondCfg().depth_fault_p, 0.0)

@@ -119,6 +119,13 @@
 # (and narrows the field of view by up to 1 + 2 x fraction), so an arm with
 # it needs its control with it: arms 2 and 8 at the same OFFCENTRE.
 #
+# FAULTS=<probability> (unset: 0) is --train.depth-fault-p for any arm: that
+# share of the training clips is fed sparse depth with sensor faults
+# (depth_cond/faults.py: holes and wrong depth on world-anchored surfaces, a
+# range limit, depth-edge errors, outliers, speckle), the ground truth
+# untouched. It changes what every arm is fed, so arms are compared at the
+# same FAULTS.
+#
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
 #   ACCUM=8 HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=12-14,16 ...   # the scale belief, against arm 7
@@ -283,6 +290,7 @@ if [ "$CLIP" != 16 ]; then
            --train.depth-dropout-last-start $((CLIP / 2 - 1)))
 fi
 [ -z "${OFFCENTRE:-}" ] || LONG+=(--train-dataset.aug-offcentre "$OFFCENTRE")
+[ -z "${FAULTS:-}" ] || LONG+=(--train.depth-fault-p "$FAULTS")
 [ -z "${RAY_WEIGHT:-}" ] || LONG+=(--ray-head.weight "$RAY_WEIGHT")
 [ -z "${READOUT_WEIGHT:-}" ] || LONG+=(--scale-token.readout-weight "$READOUT_WEIGHT")
 # chunks only when there is more than one (a 17-frame clip would leave a

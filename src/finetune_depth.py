@@ -61,6 +61,7 @@ from streamvggt.depth_cond import (
     seed_everything,
     simulate_sparse_depth,
 )
+from streamvggt.depth_cond.faults import fault_depth
 from streamvggt.depth_cond.rays import angular_error_deg, ray_direction_loss
 from streamvggt.depth_cond.scale_token import (
     scale_readout_loss,
@@ -938,6 +939,11 @@ def train_loop(
             # stats before the dropout: they describe the configured sparsity,
             # comparable with runs without it
             sparse_stats = sparse_depth_stats(batch, mcfg.depth_cond.sim_mask_ratio)
+            # training batches only, as the dropout below: validation is fed
+            # the exact GT samples on every frame
+            fault_depth(
+                batch, mcfg.train.depth_fault_p, mcfg.train.depth_fault_kinds
+            )
             # training batches only: validation keeps every frame fed
             withhold_depth(
                 batch,
