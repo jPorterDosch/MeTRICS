@@ -121,8 +121,8 @@ def test_a_surface_bias_scales_the_region_by_one_factor():
     changed = ratio.abs() > 1e-6
     assert bool(_fed(views).all()) and bool(changed.any())
     lo, hi = RANGES["surface_bias"]
-    assert lo - 1e-4 <= float(ratio[changed].abs().min())
-    assert float(ratio[changed].abs().max()) <= hi + 1e-4
+    assert lo - 1e-4 <= float(ratio[changed].min())
+    assert float(ratio[changed].max()) <= hi + 1e-4
     assert float(ratio[changed].max() - ratio[changed].min()) < 1e-4
 
 
@@ -149,21 +149,24 @@ def test_the_range_limit_removes_the_far_depth_on_every_frame():
     assert torch.equal(_gt(views)[0], depth)  # and the far GT is still there
 
 
-def test_boundary_errors_sit_on_the_near_side_of_a_depth_edge():
+def test_boundary_errors_sit_on_both_sides_of_a_depth_edge():
     torch.manual_seed(5)
     views = _clip()
     apply_faults(views, 0, [DepthFault.BOUNDARY])
     values, gt = _values(views), _gt(views)
     changed = values != gt
     assert bool(changed.any()) and bool(_fed(views).all())
-    assert bool((gt[changed] == 1.0).all())  # the object reads the wall
-    assert bool((values[changed] > 1.0).all()) and bool((values[changed] <= 2.0).all())
+    # the object reads the wall on one side, the wall the object on the other
+    assert bool((gt[changed] == 1.0).any()) and bool((gt[changed] == 2.0).any())
+    assert bool((values[changed] > 1.0).all()) and bool((values[changed] < 2.0).all())
     reach = RANGES["boundary_shift"][1]
     for t in range(S):
         rows, columns = changed[t].nonzero().unbind(1)
-        wall = (gt[t] == 2.0).float()[None, None]
-        near_wall = torch.nn.functional.max_pool2d(wall, 2 * reach + 1, 1, reach)[0, 0]
-        assert bool((near_wall[rows, columns] == 1).all())
+        for surface in (1.0, 2.0):  # within reach of both surfaces
+            near = torch.nn.functional.max_pool2d(
+                (gt[t] == surface).float()[None, None], 2 * reach + 1, 1, reach
+            )[0, 0]
+            assert bool((near[rows, columns] == 1).all())
 
 
 def test_outliers_are_few_and_from_the_frame():
@@ -186,6 +189,26 @@ def test_speckle_grows_with_the_depth():
     assert float(far) > 1.5 * float(near) > 0
     assert float(far) <= RANGES["speckle"][1] * 1.2
     assert abs(float(error.mean())) < 0.01
+
+
+def test_speckle_stops_growing_at_the_cap():
+    torch.manual_seed(8)
+    # mostly 1 m, with a band 16 m away: 16 x the median depth
+    depth = torch.ones(H, W)
+    depth[:8] = 16.0
+    views = [
+        {
+            "depthmap": depth[None].clone(),
+            "sparse_depth": depth[None].clone(),
+            "sparse_depth_mask": torch.ones(1, H, W, dtype=torch.bool),
+        }
+        for _ in range(S)
+    ]
+    apply_faults(views, 0, [DepthFault.SPECKLE])
+    error = (_values(views) / _gt(views)).log()
+    gt = _gt(views)
+    ratio = float(error[gt == 16.0].std() / error[gt == 1.0].std())
+    assert abs(ratio - RANGES["speckle_growth"]) < 0.4
 
 
 def test_the_surface_faults_need_world_points():

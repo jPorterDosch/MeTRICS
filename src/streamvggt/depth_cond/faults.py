@@ -7,34 +7,39 @@ share of the clips. The GT depth, and with it every loss target and the
 oracle scale, stays as it was: the model is asked for the true depth from a
 faulty input.
 
-A fault is defined by what it is attached to, which fixes how it behaves
-over the frames of a clip:
+A fault is grouped by what it is attached to, which constrains how it
+behaves over the frames of a clip:
 
-  the SURFACE   a material the sensor cannot measure (specular, dark,
-                transparent). The fault holds on that surface while it is in
-                view and moves through the image with the camera. A region
-                is every pixel whose world point (view['pts3d']) lies within
-                a radius of a point on a surface, the same point for every
-                frame of the clip.
+  the SURFACE   surface-linked: the fault holds on a part of the scene while
+                that part is in view, and moves through the image with the
+                camera, as on a material the sensor cannot measure (specular,
+                dark, transparent). It is not a simulation of materials: a
+                region is a ball in WORLD coordinates, one centre (the world
+                point view['pts3d'] of a random GT pixel) and one radius for
+                the whole clip, and covers the pixels of every frame whose
+                world point lies inside it. It does not follow an object
+                that moves in the world.
       SURFACE_HOLE   no depth on the region
       SURFACE_BIAS   the region's depth x one factor (a wrong surface, as
                      behind glass)
 
-  the SENSOR    a limit of the device. Constant over the clip, in the
-                sensor's own terms.
+  the SENSOR    sensor-linked: a limit of the device. Constant over the
+                clip, in the sensor's own terms.
       RANGE          no depth beyond a distance; the GT beyond it is still
                      supervised
-      BOUNDARY       a pixel beside a depth edge reads the farther surface,
-                     or a depth between the two: the offset between a depth
-                     sensor and the camera, and the mixed returns of a
-                     time-of-flight pixel. The side of the edge it happens
-                     on is one direction per clip
+      BOUNDARY       a pixel beside a depth edge reads the surface across
+                     it, nearer or farther, or a depth between the two: the
+                     offset between a depth sensor and the camera (far depth
+                     on the near surface), a depth map that is misregistered
+                     or fattens the foreground (near depth on the far one),
+                     and the mixed returns of a time-of-flight pixel. The
+                     pixel it reads is one image offset per clip
 
-  the MEASUREMENT  redrawn on every frame.
+  the MEASUREMENT  measurement-level: redrawn on every frame.
       OUTLIER        a few fed pixels read a depth from elsewhere in the
                      frame (a wrong match, a multi-path return)
       SPECKLE        every fed pixel x exp(sigma eps), sigma growing with
-                     the depth
+                     the depth, up to a cap
 
 The strengths are drawn per clip from the ranges of RANGES. They are wide on
 purpose and not fitted to a sensor: the point is that the model meets every
@@ -56,25 +61,32 @@ import torch
 from .config import DepthFault
 
 # What a faulty clip draws its strengths from, uniformly (integers included).
+# Only the OUTLIER numbers come from a paper; the rest are chosen wide and
+# have no measurement behind them.
 RANGES = {
+    # odds that a faulty clip carries a given kind (at least one always)
+    "kind_odds": 0.5,
     # surface regions per clip, and each one's radius as a share of the median
     # depth of the frame its centre is drawn on
     "regions": (1, 4),
     "radius": (0.05, 0.4),
-    # |log factor| of a SURFACE_BIAS region; the sign is drawn too
-    "surface_bias": (0.1, 0.7),
+    # log factor of a SURFACE_BIAS region: half to twice the depth
+    "surface_bias": (-0.7, 0.7),
     # RANGE: the quantile of the clip's GT depth the sensor reaches
     "range_quantile": (0.3, 0.9),
     # BOUNDARY: pixels between a pixel and the one it reads, and the log
     # depth ratio from which two neighbours count as two surfaces
-    "boundary_shift": (1, 4),
+    "boundary_shift": (1, 8),
     "boundary_edge": 0.1,
     # OUTLIER: share of the fed pixels (0-5% and the 5th-95th percentile of
     # the frame's depth are OMNI-DC's, arXiv 2411.19278 appendix F.2)
     "outlier_fraction": (0.0, 0.05),
     "outlier_quantiles": (0.05, 0.95),
-    # SPECKLE: sigma of the log depth at the frame's median depth
+    # SPECKLE: sigma of the log depth at the frame's median depth. It grows
+    # in proportion to the depth, up to speckle_growth x that sigma: without
+    # the cap the far pixels of an outdoor frame are fed noise only
     "speckle": (0.005, 0.05),
+    "speckle_growth": 4.0,
 }
 
 
@@ -170,20 +182,20 @@ def apply_faults(views: list[dict], b: int, kinds: list[DepthFault]) -> None:
     if DepthFault.SURFACE_BIAS in kinds:
         for region in surface_regions(views, b):
             log_factor = _uniform(*RANGES["surface_bias"], device)
-            if float(torch.rand((), device=device)) < 0.5:
-                log_factor = -log_factor
             depth = torch.where(region, depth * math.exp(log_factor), depth)
     if DepthFault.BOUNDARY in kinds:
         shift = _integer(*RANGES["boundary_shift"], device)
         angle = _uniform(0.0, 2.0 * math.pi, device)
         dy, dx = round(shift * math.sin(angle)), round(shift * math.cos(angle))
         for t in range(S):
-            far = _across_edge(gt[t], dy, dx)
-            # the farther surface only: a sensor beside the camera sees past
-            # the edge of the near one
-            hit = (gt[t] > 0) & (far > gt[t] * math.exp(RANGES["boundary_edge"]))
+            other = _across_edge(gt[t], dy, dx)
+            own = gt[t].clamp_min(1e-6)
+            # either way across the edge: far depth on the near surface on
+            # one side of an object, near depth on the far one on the other
+            step = (other.clamp_min(1e-6) / own).log().abs()
+            hit = (gt[t] > 0) & (other > 0) & (step > RANGES["boundary_edge"])
             mix = torch.rand(gt[t].shape, device=device)  # 0 own .. 1 the other
-            between = gt[t].clamp_min(1e-6) ** (1 - mix) * far.clamp_min(1e-6) ** mix
+            between = own ** (1 - mix) * other.clamp_min(1e-6) ** mix
             depth[t] = torch.where(hit, between, depth[t])
     if DepthFault.OUTLIER in kinds:
         fraction = _uniform(*RANGES["outlier_fraction"], device)
@@ -200,6 +212,7 @@ def apply_faults(views: list[dict], b: int, kinds: list[DepthFault]) -> None:
             if not fed[t].any():
                 continue
             relative = gt[t] / gt[t][fed[t]].median().clamp_min(1e-6)
+            relative = relative.clamp(max=RANGES["speckle_growth"])
             depth[t] = depth[t] * torch.exp(sigma * relative * torch.randn_like(depth[t]))
 
     depth = depth * fed
@@ -210,8 +223,8 @@ def apply_faults(views: list[dict], b: int, kinds: list[DepthFault]) -> None:
 
 def fault_depth(views: list[dict], p: float, kinds: list[DepthFault]) -> int:
     """With probability `p` per clip, corrupt its fed sparse depth with a
-    random non-empty subset of `kinds` (each kind in or out with equal
-    odds). In place; returns the number of clips corrupted. The views' fed
+    random non-empty subset of `kinds` (each kind in with odds
+    RANGES["kind_odds"]). In place; returns the number of clips corrupted. The views' fed
     tensors are replaced by copies first, so nothing shared with the GT is
     written to."""
     kinds = [DepthFault(k) for k in kinds]
@@ -226,7 +239,8 @@ def fault_depth(views: list[dict], p: float, kinds: list[DepthFault]) -> int:
         view["sparse_depth"] = view["sparse_depth"].clone()
         view["sparse_depth_mask"] = view["sparse_depth_mask"].clone()
     for b in faulty.nonzero().flatten().tolist():
-        chosen = [k for k in kinds if float(torch.rand((), device=device)) < 0.5]
+        odds = RANGES["kind_odds"]
+        chosen = [k for k in kinds if float(torch.rand((), device=device)) < odds]
         if not chosen:
             chosen = [kinds[_integer(0, len(kinds) - 1, device)]]
         apply_faults(views, b, chosen)
