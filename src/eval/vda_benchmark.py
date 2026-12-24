@@ -186,6 +186,37 @@ SPECS: dict[str, BenchSpec] = {
     ),
 }
 
+# Not VDA's either: VOID, whose sensor depth is the few points a frame its
+# visual-inertial odometry tracked, in the releases with about 150, 500 and
+# 1500 of them (datasets_preprocess/export_void_bench.py). Two sets each.
+# void_<n>: 128-frame clips of the 48 TRAINING sequences, for scale_drift
+# (nothing here trains on VOID; its test sequences are too short for clips).
+# void_<n>_test: the 8 test sequences whole (44 to 170 frames, 800 in all),
+# the split the depth-completion literature reports. Depth is scored up to
+# 5 m, as that literature does.
+for _points in (150, 500, 1500):
+    _name = f"void_{_points}"
+    SPECS[_name] = BenchSpec(
+        _name,
+        f"{_name}/{_name}_video.json",
+        5.0,
+        (0, 480, 0, 640),
+        128,
+        True,
+        tae_json=f"{_name}/{_name}_video.json",
+        tae_scenes=1000,
+        tae_range=(0, 128),
+    )
+    SPECS[f"{_name}_test"] = BenchSpec(
+        f"{_name}_test",
+        f"{_name}/{_name}_test.json",
+        5.0,
+        (0, 480, 0, 640),
+        200,
+        True,
+        base=_name,
+    )
+
 
 @dataclass
 class Frame:
@@ -458,6 +489,38 @@ def build_views(
     return views
 
 
+def sensor_to_grid(depth: np.ndarray, valid: np.ndarray, h: int, w: int) -> np.ndarray:
+    """A sensor's depth map on the h x w model grid, 0 where it has no value.
+
+    It is the nearest-exact resize build_views gives the GT, and then, on a
+    smaller grid, every grid pixel that resize left empty takes the
+    measurement nearest its centre among those that fall inside it. So a
+    dense map is sampled at the same source pixels as the GT, and a sparse
+    one keeps its points: the resize alone looks at one source pixel per grid
+    pixel and drops the points in between, a third of VOID's (640 -> 518
+    wide) and five in six of a KITTI scan's (1242 -> 518). A measurement is
+    lost only to another one in the same grid pixel."""
+    H, W = depth.shape
+    out = cv2.resize(
+        np.where(valid, depth, 0.0).astype(np.float32),
+        (w, h),
+        interpolation=cv2.INTER_NEAREST_EXACT,
+    )
+    if h > H or w > W:
+        return out
+    ys, xs = np.nonzero(valid)
+    # where the centre of each measured pixel lands, in grid pixels
+    gy, gx = (ys + 0.5) * h / H, (xs + 0.5) * w / W
+    ty, tx = np.floor(gy).astype(np.int64), np.floor(gx).astype(np.int64)
+    off = np.maximum(np.abs(gy - ty - 0.5), np.abs(gx - tx - 0.5))
+    # farthest from its grid pixel's centre first: on a shared grid pixel the
+    # last write, the nearest, stays
+    order = np.argsort(-off, kind="stable")
+    flat = np.zeros(h * w, dtype=np.float32)
+    flat[(ty * w + tx)[order]] = depth[ys, xs][order]
+    return np.where(out > 0, out, flat.reshape(h, w))
+
+
 def attach_sensor_depth(
     views: list[dict], seq: Sequence, spec: BenchSpec, sensor: str
 ) -> None:
@@ -465,10 +528,10 @@ def attach_sensor_depth(
     frame as the sparse depth, in place of a draw from the GT: every pixel the
     sensor has a value for, at the value it has, errors and holes included.
 
-    The map goes onto the model grid exactly as build_views puts the GT there
-    (same canvas for a whole-frame input, same nearest-exact resize, same
-    valid range), so a sensor pixel conditions the RGB pixel it was measured
-    at."""
+    The map goes onto the model grid as build_views puts the GT there (same
+    canvas for a whole-frame input, same valid range), so a sensor pixel
+    conditions the RGB pixel it was measured at; sensor_to_grid keeps the
+    measurements a plain resize would drop."""
     for view, fr in zip(views, seq.frames, strict=True):
         if sensor not in fr.sensors:
             raise KeyError(
@@ -484,9 +547,11 @@ def attach_sensor_depth(
             canvas[top : top + H, left : left + W] = src
             src = canvas
         h, w = view["depthmap"].shape[-2:]
-        depth = cv2.resize(src, (w, h), interpolation=cv2.INTER_NEAREST_EXACT)
-        valid = np.isfinite(depth) & (depth > 1e-3) & (depth < spec.max_depth)
-        depth = np.where(valid, depth, 0.0).astype(np.float32)
+        # the valid range first: a value outside it must not take a grid
+        # pixel from a measurement inside it
+        measured = np.isfinite(src) & (src > 1e-3) & (src < spec.max_depth)
+        depth = sensor_to_grid(src, measured, h, w)
+        valid = depth > 0
         device = view["depthmap"].device
         view["sparse_depth"] = torch.from_numpy(depth)[None].to(device)
         view["sparse_depth_mask"] = torch.from_numpy(valid)[None].to(device)
