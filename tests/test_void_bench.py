@@ -152,3 +152,62 @@ def test_points_are_fed_and_both_sets_load(bench: Path) -> None:
 
     test = VB.load_manifest(bench, VB.SPECS[f"{RELEASE}_test"])
     assert len(test) == 1 and len(test[0]) == 4
+
+
+def test_completion_row_is_mae_and_rmse_in_millimetres() -> None:
+    from eval import protocols as P
+
+    gt = np.full((3, 4, 4), 2.0, np.float32)
+    gt[0, 0, 0] = 0.1  # nearer than the range: not scored
+    gt[0, 0, 1] = 9.0  # farther than the range: not scored
+    gt[2] = 0.0  # a frame with no GT: dropped
+    pred = gt.copy()
+    pred[0] = 2.1  # 100 mm off on the 14 scored pixels
+    pred[1, 0, :2] = 2.4, 1.6  # two pixels 400 mm off, fourteen exact
+    out = P.completion_metrics(pred, gt, 0.2, 5.0)
+    assert out["frames"] == 2.0
+    assert out["mae_mm"] == pytest.approx((100.0 + 2 * 400.0 / 16) / 2, rel=1e-4)
+    assert out["rmse_mm"] == pytest.approx(
+        (100.0 + (2 * 400.0**2 / 16) ** 0.5) / 2, rel=1e-4
+    )
+    empty = P.completion_metrics(pred[2:], gt[2:], 0.2, 5.0)
+    assert empty["frames"] == 0.0 and np.isnan(empty["mae_mm"])
+
+
+def test_completion_is_pooled_over_frames_not_sequences() -> None:
+    import bench_eval as BE
+    from eval import protocols as P
+
+    def row(mae: float, frames: float) -> dict:
+        blank = {p: P.EMPTY.as_dict() for p in BE.PROTOCOLS}
+        completion = {"mae_mm": mae, "rmse_mm": 2 * mae, "frames": frames}
+        return {"dataset": "void_1500_test", "mode": "stream", "density": 1.0,
+                "realized_density": 0.002, "completion": completion, **blank}
+
+    out = BE.aggregate([row(10.0, 30), row(50.0, 10)], [])
+    base = "void_1500_test/stream/d100"
+    assert out[f"{base}/completion_mae_mm"] == pytest.approx(20.0)
+    assert out[f"{base}/completion_rmse_mm"] == pytest.approx(40.0)
+    assert out[f"{base}/completion_frames"] == 40.0
+
+
+def test_benchmark_feeds_the_sensor_when_asked(bench: Path) -> None:
+    import bench_eval as BE
+
+    spec = VB.SPECS[f"{RELEASE}_test"]
+    assert spec.min_depth == 0.2 and VB.SPECS["scannet"].min_depth == 1e-3
+    seq = VB.load_manifest(bench, spec)[0]
+    device = torch.device("cpu")
+    views = VB.build_views(seq, spec, VB.gt_stack(seq, spec), 518, device)
+    cfg = BE.BenchmarkCfg(sensor="points", densities=(1.0,), clouds_per_dataset=0)
+    cfg.validate()
+    realized = BE.feed_depth(cfg, views, seq, spec, 1.0, "t", device)
+    mask = views[0]["sparse_depth_mask"][0]
+    assert int(mask.sum()) == len(POINTS)
+    assert realized == pytest.approx(len(POINTS) / mask.numel())
+    # without a sensor: the draw from the GT, as before
+    drawn = BE.feed_depth(BE.BenchmarkCfg(), views, seq, spec, 0.05, "t", device)
+    assert 0.03 < drawn < 0.06
+    # below density 1 the sensor's map is thinned to the patch draw
+    thinned = BE.feed_depth(cfg, views, seq, spec, 0.05, "t", device)
+    assert thinned <= realized

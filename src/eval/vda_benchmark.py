@@ -44,6 +44,9 @@ class BenchSpec:
     )
     # the manifest lists UNCROPPED frames (see Sequence.rgb_uncropped)
     rgb_uncropped: bool = False
+    # nearest GT depth of the `completion` row (protocols.completion_metrics)
+    # and of nothing else: every other protocol scores from 1e-3 m, as VDA
+    min_depth: float = 1e-3
 
     @property
     def dirname(self) -> str:
@@ -193,7 +196,8 @@ SPECS: dict[str, BenchSpec] = {
 # (nothing here trains on VOID; its test sequences are too short for clips).
 # void_<n>_test: the 8 test sequences whole (44 to 170 frames, 800 in all),
 # the split the depth-completion literature reports. Depth is scored up to
-# 5 m, as that literature does.
+# 5 m, and the `completion` row (MAE, RMSE) from 0.2 m, as that literature
+# does.
 for _points in (150, 500, 1500):
     _name = f"void_{_points}"
     SPECS[_name] = BenchSpec(
@@ -206,6 +210,7 @@ for _points in (150, 500, 1500):
         tae_json=f"{_name}/{_name}_video.json",
         tae_scenes=1000,
         tae_range=(0, 128),
+        min_depth=0.2,
     )
     SPECS[f"{_name}_test"] = BenchSpec(
         f"{_name}_test",
@@ -215,6 +220,7 @@ for _points in (150, 500, 1500):
         200,
         True,
         base=_name,
+        min_depth=0.2,
     )
 
 

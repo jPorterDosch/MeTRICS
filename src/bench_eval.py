@@ -29,6 +29,12 @@ Sparse depth: one TUBE_MASK patch mask per sequence (the same pixels in every
 frame, like a static sensor pattern, so no mask flicker leaks into the TAE),
 drawn from a seed fixed by (dataset, sequence, density) -- the identical
 pixel set for every mode, every checkpoint and every baseline arm.
+
+With bench.sensor the sparse depth is what that sensor recorded instead (the
+sets whose manifests carry one: hammer, kitti_sensor, void_*), and a density
+is the share of the frame, in the same patches, on which its map is kept:
+1.0 feeds the whole map. Every row also has `completion`: MAE and RMSE in
+millimetres, the numbers of the depth-completion literature.
 """
 
 from __future__ import annotations
@@ -55,6 +61,7 @@ from eval.vda_benchmark import (
     SPECS,
     BenchSpec,
     Sequence,
+    attach_sensor_depth,
     bench_root_ok,
     build_views,
     gt_stack,
@@ -99,6 +106,11 @@ class BenchmarkCfg:
     densities: tuple[float, ...] = (0.01, 0.05, 0.40)
     """Sparse depth densities (fraction of patches visible) swept per sequence. 5%
     is the training density; 40% is SPOT's real sensor."""
+    sensor: str | None = None
+    """Feed the depth this sensor recorded (a key of the manifests' `sensors`,
+    as `points` on void_1500_test) in place of a draw from the GT. Every
+    dataset of `datasets` must have it. `densities` then thin the sensor's
+    map to that share of the frame; 1.0 is the whole map."""
     tae_datasets: tuple[str, ...] = (
         "sintel",
         "scannet",
@@ -295,6 +307,29 @@ def thin_sensor_depth(
         v["sparse_depth"] = v["sparse_depth"] * mask
 
 
+def feed_depth(
+    cfg: BenchmarkCfg,
+    views: list[dict],
+    seq: Sequence,
+    spec: BenchSpec,
+    density: float,
+    tag: str,
+    device: torch.device,
+) -> float:
+    """Give the views their sparse depth for one density -- a draw from the
+    GT, or with bench.sensor that sensor's map, thinned below density 1 --
+    and return the share of the pixels that are fed."""
+    if cfg.sensor is None:
+        return attach_sparse_depth(
+            views, density, tag, cfg.patch_size, cfg.seed, device
+        )
+    attach_sensor_depth(views, seq, spec, cfg.sensor)
+    if density < 1.0:
+        thin_sensor_depth(views, density, tag, cfg.patch_size, cfg.seed, device)
+    masks = torch.stack([v["sparse_depth_mask"][0] for v in views])
+    return float(masks.to(torch.float32).mean())
+
+
 @dataclass
 class Prediction:
     depth: np.ndarray  # [S,h,w] metres, model resolution
@@ -416,6 +451,12 @@ def score_sequence(
         "published": published.as_dict(),
         "sparse_aligned": sparse.as_dict(),
         "metric": metric.as_dict(),
+        # MAE and RMSE in mm, the depth-completion literature's numbers
+        "completion": (
+            P.completion_metrics(pred_gt[:0], gt[:0], spec.min_depth, spec.max_depth)
+            if disparity
+            else P.completion_metrics(pred_gt, gt, spec.min_depth, spec.max_depth)
+        ),
     }
     return row, aligned
 
@@ -724,6 +765,17 @@ def aggregate(rows: list[dict], tae_rows: list[dict]) -> dict[str, float]:
             out[f"{base}/{proto}_n_scored"] = float(
                 sum(1 for r in rs if np.isfinite(r[proto]["abs_rel"]))
             )
+        # the mean over FRAMES, not over sequences: the literature's numbers
+        # are over the images of a test split (absent in rows before 2026-12-24)
+        done = [r["completion"] for r in rs if r.get("completion", {}).get("frames")]
+        frames = sum(c["frames"] for c in done)
+        for m in ("mae_mm", "rmse_mm"):
+            out[f"{base}/completion_{m}"] = (
+                sum(c[m] * c["frames"] for c in done) / frames
+                if frames
+                else float("nan")
+            )
+        out[f"{base}/completion_frames"] = float(frames)
     tgroups: dict[tuple[str, str, str], list[dict]] = {}
     for r in tae_rows:
         tgroups.setdefault(
@@ -891,8 +943,8 @@ def run_benchmark(
                     accelerator.print(f"[bench] {tag}: missing GT camera(s); no TAE")
                 new_rows, new_tae = [], []
                 for density in cfg.densities:
-                    realized = attach_sparse_depth(
-                        views, density, tag, patch, seed, device
+                    realized = feed_depth(
+                        cfg, views, seq, spec, density, tag, device
                     )
                     pred = predict_on_gt(net, accelerator, views, gt.shape[1:], amp)
                     row, aligned = score_sequence(
@@ -967,8 +1019,8 @@ def run_benchmark(
                     gt, views = _prepare_sequence(spec, seq, cfg.image_size, device)
                     new_tae = []
                     for density in cfg.densities:
-                        realized = attach_sparse_depth(
-                            views, density, tag, patch, seed, device
+                        realized = feed_depth(
+                            cfg, views, seq, spec, density, tag, device
                         )
                         pred = predict_on_gt(net, accelerator, views, gt.shape[1:], amp)
                         win, win_gt, win_pred = tae_window(spec, seq, gt, pred)

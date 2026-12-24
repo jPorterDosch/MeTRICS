@@ -259,6 +259,33 @@ def metric_metrics(
     return vda_frame_metrics(clipped, gt, valid)
 
 
+def completion_metrics(
+    pred_depth: np.ndarray, gt: np.ndarray, min_depth: float, max_depth: float
+) -> dict[str, float]:
+    """MAE and RMSE in millimetres, as the depth-completion literature
+    reports them (KITTI depth completion, VOID): no alignment; per frame over
+    the GT pixels with min_depth < gt < max_depth, the prediction clipped to
+    that range; then the mean over the frames that have such a pixel.
+    `frames` is their number, so sequences can be pooled by frame."""
+    _check_seq("pred_depth", pred_depth, gt)
+    pred = np.clip(_finite_or_floor(pred_depth), max(min_depth, DEPTH_FLOOR), max_depth)
+    valid = (gt > min_depth) & (gt < max_depth)
+    mae, rmse = [], []
+    for p, g, v in zip(pred, gt, valid, strict=True):
+        if not v.any():
+            continue
+        err = (p[v].astype(np.float64) - g[v]) * 1000.0
+        mae.append(np.abs(err).mean())
+        rmse.append(np.sqrt((err**2).mean()))
+    if not mae:
+        return {"mae_mm": float("nan"), "rmse_mm": float("nan"), "frames": 0.0}
+    return {
+        "mae_mm": float(np.mean(mae)),
+        "rmse_mm": float(np.mean(rmse)),
+        "frames": float(len(mae)),
+    }
+
+
 def affine_fit(pred: np.ndarray, target: np.ndarray) -> tuple[float, float]:
     """Least-squares (s, t) with s*pred + t ~ target over 1-D arrays.
     A constant prediction has no identifiable scale: s=1, t = mean offset."""
