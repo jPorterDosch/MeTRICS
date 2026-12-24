@@ -2286,9 +2286,9 @@ def main() -> None:
         type=float,
         default=None,
         help="share of pixels in every clip's sparse-depth draw (spatial "
-        f"sparsity; default {DENSITY}). With --sensor: the share of the frame, "
-        "in the same patches, on which the sensor's map is kept (default 1, "
-        "the whole map)",
+        f"sparsity; default {DENSITY} without --sensor). With --sensor: the "
+        "share of the frame, in the same patches, on which the sensor's map "
+        "is kept (default 1, the whole map)",
     )
     ap.add_argument(
         "--dataset",

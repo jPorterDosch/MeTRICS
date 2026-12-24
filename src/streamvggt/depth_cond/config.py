@@ -500,6 +500,14 @@ class TrainCondCfg:
     # Where the SURFACE regions stay over the clip. WORLD is the fault; IMAGE
     # and FRAME are its controls, with the same regions on any one frame.
     depth_fault_placement: FaultPlacement = FaultPlacement.WORLD
+    # Lowest and highest share of the patches a training clip is fed sparse
+    # depth on. A clip draws one share for all its frames, log-uniform over
+    # the range (sparse.draw_mask_ratio), in place of the one share
+    # 1 - depth_cond.sim_mask_ratio that every clip gets when this is None.
+    # Training batches only: validation stays at sim_mask_ratio, so its
+    # numbers are comparable between runs. For the patch modes of
+    # depth_cond.sim_mode only (MetricCfg.validate).
+    depth_density_range: tuple[float, float] | None = None
     # Output heads to fully unfreeze during fine-tuning, in BOTH injection
     # arms (the arms stay comparable because this knob is part of the hashed
     # manifest). The pretrained heads must be free to move for the output to
@@ -525,6 +533,22 @@ class TrainCondCfg:
             )
         if self.depth_fault_p > 0 and not self.depth_fault_kinds:
             raise ValueError("train.depth_fault_kinds must name at least one kind")
+        if self.depth_density_range is not None:
+            # a list after a round trip through a checkpoint or manifest
+            self.depth_density_range = tuple(
+                float(d) for d in self.depth_density_range
+            )
+            if len(self.depth_density_range) != 2:
+                raise ValueError(
+                    "train.depth_density_range takes the lowest and the highest "
+                    f"density, got {self.depth_density_range}"
+                )
+            lo, hi = self.depth_density_range
+            if not 0.0 < lo <= hi <= 1.0:
+                raise ValueError(
+                    "train.depth_density_range must satisfy 0 < lowest <= highest "
+                    f"<= 1, got {self.depth_density_range}"
+                )
         if not self.depth_dropout_kinds:
             raise ValueError("train.depth_dropout_kinds must name at least one kind")
         w = self.depth_dropout_weights
@@ -707,6 +731,16 @@ class MetricCfg:
         self.train.validate()
         self.scale_token.validate()
         self.ray_head.validate()
+        if (
+            self.train.depth_density_range is not None
+            and self.depth_cond.sim_mode
+            not in (SparseSimMode.RANDOM, SparseSimMode.TUBE_MASK)
+        ):
+            raise ValueError(
+                "train.depth_density_range draws a share of the patches, so it "
+                "needs depth_cond.sim_mode random or tube_mask, got "
+                f"{self.depth_cond.sim_mode.value}"
+            )
         if (
             self.scale_token.enabled
             and self.scale_token.recurrent

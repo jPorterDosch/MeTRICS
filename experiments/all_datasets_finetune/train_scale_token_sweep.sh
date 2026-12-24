@@ -129,6 +129,14 @@
 # Virtual KITTI 2 is in every training mixture, with TartanAir's share of an
 # epoch: driving scenes, the only ones in the mixture.
 #
+# DENSITY_RANGE="<lowest> <highest>" (unset: every clip at 5%) is
+# --train.depth-density-range for any arm: each training clip is fed sparse
+# depth on its own share of the patches, log-uniform between the two (as
+# "0.001 0.9": from one patch to most of the frame, the span from
+# visual-inertial points to a depth camera). Validation stays at 5%. It
+# changes what every arm is fed, so arms are compared at the same
+# DENSITY_RANGE.
+#
 # PLACEMENT=<WORLD|IMAGE|FRAME> (unset: WORLD) is --train.depth-fault-placement,
 # where the surface regions of FAULTS stay over a clip: on the scene, on the
 # image, or redrawn on every frame. IMAGE and FRAME are the controls of WORLD:
@@ -302,6 +310,9 @@ fi
 [ -z "${OFFCENTRE:-}" ] || LONG+=(--train-dataset.aug-offcentre "$OFFCENTRE")
 [ -z "${FAULTS:-}" ] || LONG+=(--train.depth-fault-p "$FAULTS")
 [ -z "${PLACEMENT:-}" ] || LONG+=(--train.depth-fault-placement "$PLACEMENT")
+# two words on purpose: the lowest and the highest density
+# shellcheck disable=SC2086
+[ -z "${DENSITY_RANGE:-}" ] || LONG+=(--train.depth-density-range $DENSITY_RANGE)
 [ -z "${RAY_WEIGHT:-}" ] || LONG+=(--ray-head.weight "$RAY_WEIGHT")
 [ -z "${READOUT_WEIGHT:-}" ] || LONG+=(--scale-token.readout-weight "$READOUT_WEIGHT")
 # chunks only when there is more than one (a 17-frame clip would leave a

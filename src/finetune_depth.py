@@ -55,6 +55,7 @@ from streamvggt.depth_cond import (
     RayHeadCfg,
     ScaleTokenCfg,
     TrainCondCfg,
+    draw_mask_ratio,
     experiment_hash,
     experiment_id,
     experiment_manifest,
@@ -822,11 +823,24 @@ def _set_data_epoch(data_loader: DataLoader, epoch: int) -> None:
         data_loader.batch_sampler.set_epoch(epoch)
 
 
-def _prepare_batch(batch: list[dict], mcfg: MetricCfg, teacher=None) -> None:
+def _prepare_batch(
+    batch: list[dict],
+    mcfg: MetricCfg,
+    teacher=None,
+    density_range: tuple[float, float] | None = None,
+) -> float | torch.Tensor:
     """Shared train/val batch preprocessing, in this order: rescale imgs to
     [0, 1], then attach the sparse-depth conditioning input (patch-masked
     samples of the GT depth), then the teacher depth for the edge term
-    (view["teacher_depth"], when a teacher is configured)."""
+    (view["teacher_depth"], when a teacher is configured).
+
+    Returns the mask ratio the sparse depth was drawn at: sim_mask_ratio, or
+    with density_range (train.depth_density_range, which only the training
+    loop passes) one ratio per clip [B]."""
+    mask_ratio: float | torch.Tensor = mcfg.depth_cond.sim_mask_ratio
+    if density_range is not None:
+        img = batch[0]["img"]
+        mask_ratio = draw_mask_ratio(img.shape[0], density_range, img.device)
     if isinstance(batch, list) and all(
         isinstance(v, dict) and "img" in v for v in batch
     ):
@@ -836,17 +850,20 @@ def _prepare_batch(batch: list[dict], mcfg: MetricCfg, teacher=None) -> None:
         batch,
         mode=mcfg.depth_cond.sim_mode,
         patch_size=mcfg.depth_cond.sim_patch_size,
-        mask_ratio=mcfg.depth_cond.sim_mask_ratio,
+        mask_ratio=mask_ratio,
         freq_map_path=mcfg.depth_cond.sim_freq_map_path,
     )
     if teacher is not None:
         teacher.annotate(batch)
+    return mask_ratio
 
 
-def sparse_depth_stats(batch: list[dict], mask_ratio: float) -> dict | None:
+def sparse_depth_stats(
+    batch: list[dict], mask_ratio: float | torch.Tensor
+) -> dict | None:
     """Achieved sparsity of the conditioning input for one batch.
 
-    ``mask_ratio`` is applied to the PATCH GRID, but a revealed pixel also has
+    ``mask_ratio`` (one number, or one per clip [B]) is applied to the PATCH GRID, but a revealed pixel also has
     to be GT-valid (simulate_sparse_depth intersects the two), so the pixels
     actually measured are the intersection and the achieved ratio is always
     >= the one requested. The excess is whatever share of the frame had no
@@ -879,9 +896,12 @@ def sparse_depth_stats(batch: list[dict], mask_ratio: float) -> dict | None:
     ratio = 1.0 - density
     # guard mask_ratio == 1.0 (nothing requested visible) so the ratio of
     # achieved to requested density stays finite
-    requested_density = max(1.0 - mask_ratio, 1e-9)
-    rel = density / requested_density
+    # per frame, in the order of ``density`` (views outermost)
+    requested = torch.as_tensor(mask_ratio, dtype=density.dtype, device=density.device)
+    requested_density = (1.0 - requested).clamp(min=1e-9).expand(per_frame[0].shape[0])
+    rel = density / requested_density.repeat(len(per_frame))
     return {
+        "sparse_ratio_requested": float(requested.mean()),
         "sparse_ratio": float(ratio.mean()),
         "sparse_ratio_max": float(ratio.max()),
         "sparse_density_rel": float(rel.mean()),
@@ -935,10 +955,13 @@ def train_loop(
         metric_logger.log_every(data_loader, args.print_freq, accelerator, header)
     ):
         with accelerator.accumulate(model):
-            _prepare_batch(batch, mcfg, teacher)
+            # training batches only: validation is fed at sim_mask_ratio
+            mask_ratio = _prepare_batch(
+                batch, mcfg, teacher, mcfg.train.depth_density_range
+            )
             # stats before the dropout: they describe the configured sparsity,
             # comparable with runs without it
-            sparse_stats = sparse_depth_stats(batch, mcfg.depth_cond.sim_mask_ratio)
+            sparse_stats = sparse_depth_stats(batch, mask_ratio)
             # training batches only, as the dropout below: validation is fed
             # the exact GT samples on every frame
             fault_depth(
@@ -1135,9 +1158,9 @@ def train_loop(
                     log_dict["train/sparse/starved_frac"] = _g(
                         sparse_stats["sparse_starved_frac"]
                     ).mean()
-                    log_dict["train/sparse/ratio_requested"] = (
-                        mcfg.depth_cond.sim_mask_ratio
-                    )
+                    log_dict["train/sparse/ratio_requested"] = _g(
+                        sparse_stats["sparse_ratio_requested"]
+                    ).mean()
                 accelerator.log(misc.aggregate_per_view_metrics(log_dict), step=step)
 
         # mid-epoch checkpoint-last saves (ported from finetune.py): without
