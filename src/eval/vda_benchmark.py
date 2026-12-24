@@ -168,6 +168,22 @@ SPECS: dict[str, BenchSpec] = {
         tae_scenes=1000,  # no cap: every clip of the manifest
         tae_range=(0, 128),
     ),
+    # Not VDA's either: the KITTI depth-completion validation drives as
+    # 128-frame clips with the raw LiDAR scan of each frame as its sensor
+    # depth (datasets_preprocess/export_kitti_sensor_bench.py). Its own tree,
+    # RGB and depth on one grid; the crop is the whole frame of every drive
+    # (they are 370 to 376 rows of 1224 to 1242).
+    "kitti_sensor": BenchSpec(
+        "kitti_sensor",
+        "kitti_sensor/kitti_sensor_video.json",
+        80.0,
+        (0, 376, 0, 1242),
+        128,
+        True,
+        tae_json="kitti_sensor/kitti_sensor_video.json",
+        tae_scenes=1000,
+        tae_range=(0, 128),
+    ),
 }
 
 

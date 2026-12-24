@@ -124,8 +124,14 @@ schedule and noise. per_frame.csv records what each frame was really given
 by datasets_preprocess/export_hammer_bench.py), and --sensor d435|l515|tof
 then feeds what that real sensor recorded, on every pixel it has a value
 for, in place of a draw from the GT: its holes, bias and outliers are the
-feed. A curve's schedule withholds whole frames of it as before, and the
-score is against the rendered GT as before.
+feed. That is 40-80% of the frame for HAMMER's sensors, against the 5% in
+14-pixel patches the models are trained on, so --density 0.05 with --sensor
+keeps the sensor's map only inside the patches of the usual draw: the
+sensor's errors at the trained density. A curve's schedule withholds whole
+frames of it as before, and the score is against the rendered GT as before.
+--dataset kitti_sensor --sensor velodyne is the same on the KITTI
+depth-completion validation drives: the raw LiDAR scan as the feed, already
+about 4% of the frame (export_kitti_sensor_bench.py).
 
 Summary and figures are computed from per_frame.csv's rows, so a finished
 run is redrawn without a GPU (after a change to a statistic or a plot):
@@ -161,6 +167,7 @@ from bench_eval import (  # noqa: E402
     _prepare_sequence,
     _sparse_arrays,
     attach_sparse_depth,
+    thin_sensor_depth,
 )
 from eval import provenance as PROV  # noqa: E402
 from eval.depth_noise import corrupt, corrupted_share, parse_noise  # noqa: E402
@@ -188,7 +195,8 @@ class Feed:
 
     density: float = DENSITY  # share of pixels in the TUBE_MASK draw
     noise: tuple[str, ...] = ()  # eval.depth_noise corruptions, in order
-    # the recorded depth of this sensor instead of the draw (density unused)
+    # the recorded depth of this sensor instead of a draw from the GT; the
+    # draw's patches then only choose where the sensor's map is kept
     sensor: str | None = None
 
 
@@ -822,6 +830,10 @@ def _clip(seq, spec, bench, device, tae: bool = True):
     else:
         # what the sensor recorded for the clip: the same for every curve
         attach_sensor_depth(views, seq, spec, FEED.sensor)
+        if FEED.density < 1.0:
+            thin_sensor_depth(
+                views, FEED.density, tag, bench.patch_size, bench.seed, device
+            )
     depth, fed = _sparse_arrays(views)
     if FEED.noise:
         # the measurements only: the GT, and so the scored pixels, are as they
@@ -2272,8 +2284,11 @@ def main() -> None:
     ap.add_argument(
         "--density",
         type=float,
-        default=DENSITY,
-        help="share of pixels in every clip's sparse-depth draw (spatial sparsity)",
+        default=None,
+        help="share of pixels in every clip's sparse-depth draw (spatial "
+        f"sparsity; default {DENSITY}). With --sensor: the share of the frame, "
+        "in the same patches, on which the sensor's map is kept (default 1, "
+        "the whole map)",
     )
     ap.add_argument(
         "--dataset",
@@ -2284,8 +2299,8 @@ def main() -> None:
     ap.add_argument(
         "--sensor",
         default=None,
-        help="feed the depth this sensor recorded (hammer: d435, l515, tof) "
-        "instead of a sparse draw from the GT; --density is then unused",
+        help="feed the depth this sensor recorded (hammer: d435, l515, tof; "
+        "kitti_sensor: velodyne) instead of a sparse draw from the GT",
     )
     ap.add_argument(
         "--sigma-probe",
@@ -2314,6 +2329,8 @@ def main() -> None:
         raise ValueError("--curve is required (or --replot)")
     curves = [parse_curve(c) for c in args.curve]
     args.step_factor = sorted(args.step_factor)
+    if args.density is None:
+        args.density = DENSITY if args.sensor is None else 1.0
     if not 0.0 < args.density <= 1.0:
         raise ValueError(f"--density must be in (0, 1], got {args.density}")
     for text in args.noise:

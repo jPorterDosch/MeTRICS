@@ -63,7 +63,7 @@ from eval.vda_benchmark import (
     scaled_intrinsics,
 )
 from streamvggt.depth_cond.config import SparseSimMode
-from streamvggt.depth_cond.sparse import simulate_sparse_depth
+from streamvggt.depth_cond.sparse import _patch_mask, simulate_sparse_depth
 from streamvggt.utils.pose_enc import pose_encoding_to_extri_intri
 
 to_primitive = PROV.to_primitive
@@ -265,6 +265,34 @@ def attach_sparse_depth(
         )
     masks = torch.stack([v["sparse_depth_mask"][0] for v in views])
     return float(masks.to(torch.float32).mean())
+
+
+def thin_sensor_depth(
+    views: list[dict],
+    density: float,
+    tag: str,
+    patch_size: int,
+    base_seed: int,
+    device: torch.device,
+) -> None:
+    """Keep the views' sparse depth -- a real sensor's map, from
+    attach_sensor_depth -- only inside one TUBE_MASK patch draw at `density`,
+    seeded as attach_sparse_depth seeds its own: the sensor's values on the
+    share of the frame the model was trained to be given. Unlike that draw,
+    the patches are not limited to pixels with ground truth, so the sensor
+    keeps what it measured where the GT has nothing."""
+    seed = _sparse_seed(base_seed, tag, density)
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        if devices:
+            torch.cuda.manual_seed_all(seed)
+        height, width = views[0]["sparse_depth_mask"].shape[-2:]
+        visible = _patch_mask(1, height, width, patch_size, 1.0 - density, device)
+    for v in views:
+        mask = v["sparse_depth_mask"] & visible
+        v["sparse_depth_mask"] = mask
+        v["sparse_depth"] = v["sparse_depth"] * mask
 
 
 @dataclass

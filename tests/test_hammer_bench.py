@@ -133,3 +133,28 @@ def test_hammer_is_a_benchmark_set() -> None:
     spec = VB.SPECS["hammer"]
     assert spec.tae_json == spec.json and spec.max_len == 128
     assert os.path.basename(spec.json) == "hammer_video.json"
+
+
+def test_sensor_map_is_thinned_to_one_patch_draw(bench: Path) -> None:
+    import bench_eval
+
+    seq = VB.load_manifest(bench, SPEC)[0]
+    cpu = torch.device("cpu")
+
+    def fed(tag: str) -> torch.Tensor:
+        views = VB.build_views(seq, SPEC, VB.gt_stack(seq, SPEC), 518, cpu)
+        VB.attach_sensor_depth(views, seq, SPEC, "l515")
+        whole = [v["sparse_depth_mask"].clone() for v in views]
+        bench_eval.thin_sensor_depth(views, 0.25, tag, 14, 0, cpu)
+        masks = torch.stack([v["sparse_depth_mask"][0] for v in views])
+        for v, before in zip(views, whole, strict=True):
+            assert not (v["sparse_depth_mask"] & ~before).any()  # nothing added
+            assert (v["sparse_depth"][~v["sparse_depth_mask"]] == 0).all()
+            assert torch.allclose(v["sparse_depth"][v["sparse_depth_mask"]], torch.tensor(2.0))
+        return masks
+
+    masks = fed("clip")
+    assert float(masks.float().mean()) == pytest.approx(0.25, abs=0.02)
+    # the same patches in every frame, and the same draw for a tag
+    assert (masks[0] == masks[1]).all()
+    assert (fed("clip") == masks).all() and not (fed("other") == masks).all()
