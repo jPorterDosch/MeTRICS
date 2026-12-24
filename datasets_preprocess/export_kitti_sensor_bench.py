@@ -85,8 +85,13 @@ def export_drive(drive, raw, velodyne, out_dir, clip):
         sources = {
             "rgb": raw / "kitti" / date / drive / "image_02" / "data" / f"{name}.png",
             "gt": gt_dir / f"{name}.png",
-            "velodyne": velodyne / "val" / drive / "proj_depth" / "velodyne_raw"
-            / "image_02" / f"{name}.png",
+            "velodyne": velodyne
+            / "val"
+            / drive
+            / "proj_depth"
+            / "velodyne_raw"
+            / "image_02"
+            / f"{name}.png",
         }
         for kind, src in sources.items():
             if not src.is_file():

@@ -87,8 +87,12 @@ def frame_stats(sensor, gt):
     both = truth & (sensor > 0)
     stats = {"coverage": float(both.sum() / max(truth.sum(), 1))}
     if not both.any():
-        return {**stats, "bias": np.nan, "spread": np.nan,
-                **{f"beyond_{t}": np.nan for t in OUTLIER_LOGS}}
+        return {
+            **stats,
+            "bias": np.nan,
+            "spread": np.nan,
+            **{f"beyond_{t}": np.nan for t in OUTLIER_LOGS},
+        }
     ratio = np.log(sensor[both].astype(np.float64) / gt[both])
     bias = float(np.median(ratio))
     stats["bias"] = bias
@@ -173,7 +177,8 @@ def main():
         raise ValueError(f"--clip must be at least 2, got {args.clip}")
 
     sequences = sorted(
-        d for d in os.listdir(args.hammer_dir)
+        d
+        for d in os.listdir(args.hammer_dir)
         if SEQUENCE_RE.match(d) and "_naked_" not in d
     )
     if not sequences:

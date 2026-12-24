@@ -910,7 +910,9 @@ def write_histograms(path: Path, beliefs: dict) -> None:
     for j, entry in enumerate(beliefs.values()):
         arrays[f"clips_{j}"] = np.array(list(entry["clips"]))
         arrays[f"centers_{j}"] = np.asarray(entry["centers"], np.float64)
-        arrays[f"probs_{j}"] = np.stack(list(entry["clips"].values())).astype(np.float32)
+        arrays[f"probs_{j}"] = np.stack(list(entry["clips"].values())).astype(
+            np.float32
+        )
     np.savez_compressed(path, **arrays)
 
 

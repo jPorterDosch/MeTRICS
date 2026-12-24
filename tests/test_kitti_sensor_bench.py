@@ -36,7 +36,9 @@ def _drive(raw: Path, velodyne: Path, drive: str, frames: int) -> None:
         f"P_rect_02: {_matrix(P)}\nR_rect_00: {_matrix(np.eye(3))}\n"
     )
     for name in ("calib_velo_to_cam.txt", "calib_imu_to_velo.txt"):
-        (date / name).write_text(f"R: {_matrix(np.eye(3))}\nT: {_matrix(np.zeros(3))}\n")
+        (date / name).write_text(
+            f"R: {_matrix(np.eye(3))}\nT: {_matrix(np.zeros(3))}\n"
+        )
     folders = {
         "rgb": date / drive / "image_02" / "data",
         "oxts": date / drive / "oxts" / "data",
@@ -47,7 +49,9 @@ def _drive(raw: Path, velodyne: Path, drive: str, frames: int) -> None:
         folder.mkdir(parents=True)
     for i in range(frames):
         name = f"{i + 5:010d}"  # the annotated frames start at 5
-        cv2.imwrite(str(folders["rgb"] / f"{name}.png"), np.full((H, W, 3), 90, np.uint8))
+        cv2.imwrite(
+            str(folders["rgb"] / f"{name}.png"), np.full((H, W, 3), 90, np.uint8)
+        )
         gt = np.zeros((H, W), np.uint16)
         gt[H // 3 :] = 10 * 256  # 10 m, nothing in the upper third
         cv2.imwrite(str(folders["gt"] / f"{name}.png"), gt)
@@ -67,9 +71,19 @@ def bench(tmp_path, monkeypatch) -> Path:
     _drive(raw, velodyne, LONG, 5)  # two clips of 2, one frame over
     _drive(raw, velodyne, SHORT, 1)  # shorter than a clip
     monkeypatch.setattr(
-        sys, "argv",
-        ["export", "--raw", str(raw), "--velodyne", str(velodyne), "--out", str(out),
-         "--clip", "2"],
+        sys,
+        "argv",
+        [
+            "export",
+            "--raw",
+            str(raw),
+            "--velodyne",
+            str(velodyne),
+            "--out",
+            str(out),
+            "--clip",
+            "2",
+        ],
     )
     E.main()
     return out
@@ -92,7 +106,9 @@ def test_export_cuts_whole_clips_with_poses_from_the_clip_start(bench: Path) -> 
     assert record["clips"] == 2 and record["drives"] == 1
     assert record["left_out_shorter_than_a_clip"] == {SHORT: 1}
     scan = record["sensors"]["velodyne"]
-    assert scan["coverage"] == pytest.approx(11 / 41 * 0.5)  # every 4th column, every 2nd row
+    assert scan["coverage"] == pytest.approx(
+        11 / 41 * 0.5
+    )  # every 4th column, every 2nd row
     assert scan["bias"] == pytest.approx(0.0) and scan["beyond_0.1"] == 0.0
 
 

@@ -35,7 +35,11 @@ def _clip(batch: int = 1, slide: float = 0.05) -> list[dict]:
         left = 30 - round(camera_x * FOCAL / 1.0)
         depth[16:32, left : left + 16] = 1.0
         points = torch.stack(
-            [(u - W / 2) / FOCAL * depth + camera_x, (v - H / 2) / FOCAL * depth, depth],
+            [
+                (u - W / 2) / FOCAL * depth + camera_x,
+                (v - H / 2) / FOCAL * depth,
+                depth,
+            ],
             dim=-1,
         )
         views.append(
@@ -91,7 +95,9 @@ def test_a_surface_region_stays_on_its_surface_as_the_camera_moves():
     limit = 2 * RANGES["radius"][1] * 2.0  # a ball's diameter at the largest radius
     moved = False
     for region in regions:
-        inside = torch.cat([v["pts3d"][0][m] for v, m in zip(views, region, strict=True)])
+        inside = torch.cat(
+            [v["pts3d"][0][m] for v, m in zip(views, region, strict=True)]
+        )
         # one ball in the world, whatever the frame
         assert float(torch.cdist(inside, inside).max()) <= limit + 1e-4
         columns = [m.nonzero()[:, 1].float().mean() for m in region if m.any()]
@@ -287,7 +293,10 @@ def test_a_faulty_clip_leaves_the_others_of_its_batch_alone():
     count = fault_depth(views, 0.5, list(DepthFault))
     assert 0 < count < 8
     touched = torch.stack(
-        [(v["sparse_depth"] != c).flatten(1).any(1) for v, c in zip(views, clean, strict=True)]
+        [
+            (v["sparse_depth"] != c).flatten(1).any(1)
+            for v, c in zip(views, clean, strict=True)
+        ]
     ).any(0)
     assert int(touched.sum()) <= count
 

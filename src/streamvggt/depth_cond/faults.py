@@ -219,7 +219,9 @@ def apply_faults(
     fed = torch.stack([v["sparse_depth_mask"][b] for v in views]).clone()
     gt = torch.stack([_depth(v)[b] for v in views]).to(depth)
 
-    surface = [k for k in kinds if k in (DepthFault.SURFACE_HOLE, DepthFault.SURFACE_BIAS)]
+    surface = [
+        k for k in kinds if k in (DepthFault.SURFACE_HOLE, DepthFault.SURFACE_BIAS)
+    ]
     if surface and "pts3d" not in views[0]:
         raise ValueError(
             f"depth faults {[k.value for k in surface]} need view['pts3d'] "
@@ -270,7 +272,9 @@ def apply_faults(
                 continue
             relative = gt[t] / gt[t][fed[t]].median().clamp_min(1e-6)
             relative = relative.clamp(max=RANGES["speckle_growth"])
-            depth[t] = depth[t] * torch.exp(sigma * relative * torch.randn_like(depth[t]))
+            depth[t] = depth[t] * torch.exp(
+                sigma * relative * torch.randn_like(depth[t])
+            )
 
     depth = depth * fed
     for t, view in enumerate(views):

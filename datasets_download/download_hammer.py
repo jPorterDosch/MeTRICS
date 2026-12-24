@@ -352,7 +352,9 @@ class SequenceZipRouter:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Download HAMMER (RGB subset and sensor depth).")
+    parser = argparse.ArgumentParser(
+        description="Download HAMMER (RGB subset and sensor depth)."
+    )
     parser.add_argument(
         "--out",
         default="/lustre/isaac24/proj/UTK0516/metrics_data/hammer",

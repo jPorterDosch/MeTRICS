@@ -26,7 +26,9 @@ def _tree(root: Path, frames: int = FRAMES) -> Path:
             folder.mkdir(parents=True)
             for t in range(frames):
                 name = f"{t:05d}"
-                cv2.imwrite(str(folder / f"{name}_rgb.jpg"), np.full((H, W, 3), 90, np.uint8))
+                cv2.imwrite(
+                    str(folder / f"{name}_rgb.jpg"), np.full((H, W, 3), 90, np.uint8)
+                )
                 cv2.imwrite(str(folder / f"{name}_depth.png"), depth)
                 pose = np.eye(4, dtype=np.float32)
                 pose[0, 3] = t
@@ -34,7 +36,9 @@ def _tree(root: Path, frames: int = FRAMES) -> Path:
                     [[100.0, 0, W / 2], [0, 100.0, H / 2], [0, 0, 1]], dtype=np.float32
                 )
                 np.savez(
-                    folder / f"{name}_cam.npz", camera_pose=pose, camera_intrinsics=intrinsics
+                    folder / f"{name}_cam.npz",
+                    camera_pose=pose,
+                    camera_intrinsics=intrinsics,
                 )
     return root
 

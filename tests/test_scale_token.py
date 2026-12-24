@@ -1081,7 +1081,9 @@ def test_widening_a_histogram_scales_its_sigma_and_keeps_its_modes():
     two[0, 96], two[0, 160] = 0.5, 0.5  # log scale -1 and 1
     wide = head.widen(two, 0.05)[0]
     assert float(head.mean(wide[None])) == pytest.approx(0.0, abs=1e-4)
-    assert float(wide[160]) > 10 * float(wide[128]) and float(wide[96]) > 10 * float(wide[128])
+    assert float(wide[160]) > 10 * float(wide[128]) and float(wide[96]) > 10 * float(
+        wide[128]
+    )
 
 
 def test_two_hot_puts_a_target_on_its_two_nearest_centres():
@@ -1126,12 +1128,12 @@ def test_histogram_readout_loss_is_least_at_the_two_hot_target():
             }
             for i in range(3)
         ]
-        return float(
-            scale_readout_loss(preds, [], ScaleTarget.ORACLE, centers=centers)
-        )
+        return float(scale_readout_loss(preds, [], ScaleTarget.ORACLE, centers=centers))
 
     uniform = torch.full((17,), 1 / 17)
-    best = loss([exact[0], exact[1], uniform])  # the frame without a target is not scored
+    best = loss(
+        [exact[0], exact[1], uniform]
+    )  # the frame without a target is not scored
     entropy = -(exact * torch.log(exact.clamp_min(1e-30))).sum(-1).mean()
     assert best == pytest.approx(float(entropy), abs=1e-6)
     assert loss([uniform] * 3) == pytest.approx(math.log(17), abs=1e-5)

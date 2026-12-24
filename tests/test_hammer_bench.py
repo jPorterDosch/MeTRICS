@@ -23,8 +23,15 @@ from eval import vda_benchmark as VB  # noqa: E402
 H, W = 28, 42
 GT_MM = 2000  # 2 m everywhere
 SPEC = VB.BenchSpec(
-    "hammer", "hammer/hammer_video.json", 10.0, (0, H, 0, W), 2, True,
-    tae_json="hammer/hammer_video.json", tae_scenes=1000, tae_range=(0, 2),
+    "hammer",
+    "hammer/hammer_video.json",
+    10.0,
+    (0, H, 0, W),
+    2,
+    True,
+    tae_json="hammer/hammer_video.json",
+    tae_scenes=1000,
+    tae_range=(0, 2),
 )
 
 
@@ -32,7 +39,9 @@ def _sequence(hammer: Path, sensors: Path, seq: str, frames: int) -> None:
     pol = hammer / seq / "polarization"
     for sub in ("rgb", "_gt", "_pose"):
         (pol / sub).mkdir(parents=True)
-    np.savetxt(pol / "intrinsics.txt", np.array([[40.0, 0, 21], [0, 40.0, 14], [0, 0, 1]]))
+    np.savetxt(
+        pol / "intrinsics.txt", np.array([[40.0, 0, 21], [0, 40.0, 14], [0, 0, 1]])
+    )
     for folder in E.SENSORS.values():
         (sensors / seq / "polarization" / folder).mkdir(parents=True)
     for i in range(frames):
@@ -48,9 +57,15 @@ def _sequence(hammer: Path, sensors: Path, seq: str, frames: int) -> None:
         d435[:, : W // 2] = 0
         l515 = np.full((H, W), GT_MM, np.uint16)
         l515[0, 0] = 20000
-        maps = {"depth_d435": d435, "depth_l515": l515, "depth_tof": np.zeros((H, W), np.uint16)}
+        maps = {
+            "depth_d435": d435,
+            "depth_l515": l515,
+            "depth_tof": np.zeros((H, W), np.uint16),
+        }
         for folder, depth in maps.items():
-            cv2.imwrite(str(sensors / seq / "polarization" / folder / f"{name}.png"), depth)
+            cv2.imwrite(
+                str(sensors / seq / "polarization" / folder / f"{name}.png"), depth
+            )
 
 
 @pytest.fixture
@@ -60,9 +75,19 @@ def bench(tmp_path, monkeypatch) -> Path:
     _sequence(hammer, sensors, "scene2_traj1_naked_1", 5)  # the twin: left out
     _sequence(hammer, sensors, "scene3_traj1_1", 1)  # shorter than a clip
     monkeypatch.setattr(
-        sys, "argv",
-        ["export", "--hammer_dir", str(hammer), "--sensors_dir", str(sensors),
-         "--out", str(out), "--clip", "2"],
+        sys,
+        "argv",
+        [
+            "export",
+            "--hammer_dir",
+            str(hammer),
+            "--sensors_dir",
+            str(sensors),
+            "--out",
+            str(out),
+            "--clip",
+            "2",
+        ],
     )
     E.main()
     return out
@@ -150,7 +175,9 @@ def test_sensor_map_is_thinned_to_one_patch_draw(bench: Path) -> None:
         for v, before in zip(views, whole, strict=True):
             assert not (v["sparse_depth_mask"] & ~before).any()  # nothing added
             assert (v["sparse_depth"][~v["sparse_depth_mask"]] == 0).all()
-            assert torch.allclose(v["sparse_depth"][v["sparse_depth_mask"]], torch.tensor(2.0))
+            assert torch.allclose(
+                v["sparse_depth"][v["sparse_depth_mask"]], torch.tensor(2.0)
+            )
         return masks
 
     masks = fed("clip")

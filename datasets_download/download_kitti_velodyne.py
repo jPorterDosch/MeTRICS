@@ -33,7 +33,12 @@ import re
 
 from tqdm import tqdm
 
-from download_hammer import build_groups, extract_member, fetch_range, read_central_directory
+from download_hammer import (
+    build_groups,
+    extract_member,
+    fetch_range,
+    read_central_directory,
+)
 
 URL = "https://s3.eu-central-1.amazonaws.com/avg-kitti/data_depth_velodyne.zip"
 NEEDED_RE = re.compile(r"^val/[^/]+/proj_depth/velodyne_raw/image_02/\d+\.png$")
@@ -77,8 +82,12 @@ def main():
 
     missing = [m.name for m in needed if not on_disk(m)]
     if missing:
-        raise RuntimeError(f"{len(missing)} files missing after download, e.g. {missing[:3]}")
-    print(f"KITTI velodyne_raw: {len(needed)} files of {len(drives)} drives in {args.out}")
+        raise RuntimeError(
+            f"{len(missing)} files missing after download, e.g. {missing[:3]}"
+        )
+    print(
+        f"KITTI velodyne_raw: {len(needed)} files of {len(drives)} drives in {args.out}"
+    )
 
 
 if __name__ == "__main__":

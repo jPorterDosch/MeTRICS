@@ -334,7 +334,9 @@ def read_depth(
     if raw is None:
         raise FileNotFoundError(f"cannot read depth {path}")
     if raw.ndim != 2:
-        raise ValueError(f"{path}: expected a single-channel depth png, got {raw.shape}")
+        raise ValueError(
+            f"{path}: expected a single-channel depth png, got {raw.shape}"
+        )
     depth = raw.astype(np.float64) / factor
     ys, xs = crop_slices(crop)
     depth = depth[ys, xs]

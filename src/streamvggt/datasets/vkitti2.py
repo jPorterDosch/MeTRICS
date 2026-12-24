@@ -61,7 +61,9 @@ class VirtualKITTI2_Multi(BaseMultiViewDataset):
         **kwargs,
     ):
         if is_metric is not True:
-            raise ValueError(f"Virtual KITTI 2 is_metric must be True, got {is_metric!r}")
+            raise ValueError(
+                f"Virtual KITTI 2 is_metric must be True, got {is_metric!r}"
+            )
         self.ROOT = ROOT
         self.video = True
         self.is_metric = is_metric

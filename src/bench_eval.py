@@ -893,7 +893,7 @@ def run_benchmark(
         net.inference_window = cfg.window
     device = accelerator.device
     rank, world = accelerator.process_index, accelerator.num_processes
-    patch, seed = cfg.patch_size, cfg.seed
+    seed = cfg.seed
     cloud_dir = Path(output_dir) / "bench_clouds"
 
     rows: list[dict] = []
@@ -943,9 +943,7 @@ def run_benchmark(
                     accelerator.print(f"[bench] {tag}: missing GT camera(s); no TAE")
                 new_rows, new_tae = [], []
                 for density in cfg.densities:
-                    realized = feed_depth(
-                        cfg, views, seq, spec, density, tag, device
-                    )
+                    realized = feed_depth(cfg, views, seq, spec, density, tag, device)
                     pred = predict_on_gt(net, accelerator, views, gt.shape[1:], amp)
                     row, aligned = score_sequence(
                         spec, seq, gt, views, pred, MODE_STREAM, density, realized

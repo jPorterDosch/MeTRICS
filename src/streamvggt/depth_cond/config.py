@@ -535,9 +535,7 @@ class TrainCondCfg:
             raise ValueError("train.depth_fault_kinds must name at least one kind")
         if self.depth_density_range is not None:
             # a list after a round trip through a checkpoint or manifest
-            self.depth_density_range = tuple(
-                float(d) for d in self.depth_density_range
-            )
+            self.depth_density_range = tuple(float(d) for d in self.depth_density_range)
             if len(self.depth_density_range) != 2:
                 raise ValueError(
                     "train.depth_density_range takes the lowest and the highest "
@@ -660,7 +658,9 @@ class ScaleTokenCfg:
                 "the likelihood trains a sigma"
             )
         if self.bins < 0 or self.bins == 1:
-            raise ValueError(f"scale_token.bins must be 0 or at least 2, got {self.bins}")
+            raise ValueError(
+                f"scale_token.bins must be 0 or at least 2, got {self.bins}"
+            )
         if self.bins and self.sigma:
             raise ValueError(
                 "scale_token.bins and scale_token.sigma are two beliefs: set one"

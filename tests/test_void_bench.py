@@ -44,7 +44,9 @@ def _sequence(archive, seq: str, frames: int, listed: list[str] | None) -> None:
             points[row, col] = 2 * 256
         points[POINTS[1]] = 3 * 256  # one point half again too far
         pose = np.hstack([np.eye(3), [[0.01 * i], [0.0], [0.0]]])
-        archive.writestr(f"{root}/image/{time}.png", _png(np.full((H, W, 3), i, np.uint8)))
+        archive.writestr(
+            f"{root}/image/{time}.png", _png(np.full((H, W, 3), i, np.uint8))
+        )
         archive.writestr(f"{root}/ground_truth/{time}.png", _png(gt))
         archive.writestr(f"{root}/sparse_depth/{time}.png", _png(points))
         archive.writestr(
@@ -68,9 +70,21 @@ def bench(tmp_path, monkeypatch) -> Path:
             f"void_release/{RELEASE}/test_image.txt", "\n".join(reversed(listed))
         )
     monkeypatch.setattr(
-        sys, "argv",
-        ["export", "--archive", str(path), "--out", str(out), "--points", "1500",
-         "--clip", "3", "--stride", "3"],
+        sys,
+        "argv",
+        [
+            "export",
+            "--archive",
+            str(path),
+            "--out",
+            str(out),
+            "--points",
+            "1500",
+            "--clip",
+            "3",
+            "--stride",
+            "3",
+        ],
     )
     E.main()
     return out
@@ -81,7 +95,9 @@ def test_clips_come_from_training_sequences_at_the_stride(bench: Path) -> None:
         clips = json.load(f)[RELEASE]
     assert [next(iter(c)) for c in clips] == ["long0"]
     frames = clips[0]["long0"]
-    assert [fr["image"] for fr in frames] == [f"long0/rgb/{i:06d}.png" for i in range(3)]
+    assert [fr["image"] for fr in frames] == [
+        f"long0/rgb/{i:06d}.png" for i in range(3)
+    ]
     assert frames[1]["sensors"] == {"points": "long0/points/000001.png"}
     # frames 0, 3 and 6 of the sequence: the image value and the pose say so
     for i, fr in enumerate(frames):
@@ -181,8 +197,14 @@ def test_completion_is_pooled_over_frames_not_sequences() -> None:
     def row(mae: float, frames: float) -> dict:
         blank = {p: P.EMPTY.as_dict() for p in BE.PROTOCOLS}
         completion = {"mae_mm": mae, "rmse_mm": 2 * mae, "frames": frames}
-        return {"dataset": "void_1500_test", "mode": "stream", "density": 1.0,
-                "realized_density": 0.002, "completion": completion, **blank}
+        return {
+            "dataset": "void_1500_test",
+            "mode": "stream",
+            "density": 1.0,
+            "realized_density": 0.002,
+            "completion": completion,
+            **blank,
+        }
 
     out = BE.aggregate([row(10.0, 30), row(50.0, 10)], [])
     base = "void_1500_test/stream/d100"

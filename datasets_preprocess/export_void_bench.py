@@ -116,7 +116,9 @@ def export_frames(archive, members, release, seq, times, out_dir):
         stats = frame_stats(points, gt)
         # frame_stats counts the points on GT pixels; these two are of the frame
         stats["points"] = float((points > 0).sum())
-        stats["on_gt"] = float(((points > 0) & (gt > 0)).sum() / max((points > 0).sum(), 1))
+        stats["on_gt"] = float(
+            ((points > 0) & (gt > 0)).sum() / max((points > 0).sum(), 1)
+        )
         rows.append(stats)
         pose = np.loadtxt(io.BytesIO(archive.read(f"{root}/absolute_pose/{time}.txt")))
         if pose.shape != (3, 4):
@@ -189,7 +191,11 @@ def export_release(archive, release, out_root, clip, stride):
             "sequences": len(rows),
             "frames": int(sum(s["frames"] for s in rows)),
             # mean over sequences of the per-sequence means
-            SENSOR: {k: float(np.nanmean([s[k] for s in rows])) for k in keys if k != "frames"},
+            SENSOR: {
+                k: float(np.nanmean([s[k] for s in rows]))
+                for k in keys
+                if k != "frames"
+            },
         }
     record["left_out_shorter_than_a_clip"] = left_out
     record["per_sequence"] = per_seq
@@ -229,7 +235,9 @@ def main():
     )
     args = parser.parse_args()
     if args.clip < 2 or args.stride < 1:
-        raise ValueError(f"--clip >= 2 and --stride >= 1, got {args.clip}, {args.stride}")
+        raise ValueError(
+            f"--clip >= 2 and --stride >= 1, got {args.clip}, {args.stride}"
+        )
     with zipfile.ZipFile(args.archive) as archive:
         for points in args.points:
             export_release(archive, f"void_{points}", args.out, args.clip, args.stride)
