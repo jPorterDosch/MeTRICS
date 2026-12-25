@@ -44,23 +44,28 @@ class ScaleReadoutHead(nn.Module):
 
     `bins`: K > 0 makes the belief a histogram over the log scale instead: K
     outputs, the logits of K fixed bins whose centres are evenly spaced over
-    LOG_SCALE. The belief is their softmax, the log scale its mean. Zero-init
-    gives the uniform histogram, whose mean is the middle of LOG_SCALE: 0, as
-    the other heads start. Unlike a Gaussian it can hold two scales at once
-    (a room and the street outside its window) or a skewed belief."""
+    `scale_range`. The belief is their softmax, the log scale its mean.
+    Zero-init gives the uniform histogram, whose mean is the middle of
+    `scale_range`: 0 for the default, as the other heads start. Unlike a Gaussian it can hold two scales at once
+    (a room and the street outside its window) or a skewed belief.
 
-    # log sigma is kept in a range a loss cannot run away in: 1e-4 (a scale
-    # known to 0.01%, well under the 0.3% a fit to the fed depth reaches)
-    # .. 150. The bounds are soft: a hard clamp has no gradient outside its
-    # range, so a sigma driven past a bound would stay there.
-    LOG_SIGMA = (-9.2, 5.0)
-    # the bin centres of a histogram span this range of log scale: a frame
-    # whose geometric-mean depth is 1.8 cm .. 55 m. Symmetric, so the uniform
-    # histogram of a zero-init head has mean 0.
-    LOG_SCALE = (-4.0, 4.0)
+    `sigma_range`: log sigma is kept in a range a loss cannot run away in.
+    The bounds are soft: a hard clamp has no gradient outside its range, so a
+    sigma driven past a bound would stay there. Both ranges are the run's
+    (ScaleTokenCfg.log_sigma_range / log_scale_range)."""
 
-    def __init__(self, dim_in: int, hidden: int = 256, sigma: bool = False, bins: int = 0):
+    def __init__(
+        self,
+        dim_in: int,
+        hidden: int = 256,
+        sigma: bool = False,
+        bins: int = 0,
+        scale_range: tuple[float, float] = (-4.0, 4.0),
+        sigma_range: tuple[float, float] = (-9.2, 5.0),
+    ):
         super().__init__()
+        self.scale_range = tuple(scale_range)
+        self.sigma_range = tuple(sigma_range)
         if sigma and bins:
             raise ValueError("a readout is a Gaussian (sigma) or a histogram (bins), not both")
         if bins == 1 or bins < 0:
@@ -73,12 +78,12 @@ class ScaleReadoutHead(nn.Module):
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
         if bins:
-            # not in the state dict: fixed by `bins` and LOG_SCALE
-            self.register_buffer("centers", torch.linspace(*self.LOG_SCALE, bins), persistent=False)
+            # not in the state dict: fixed by `bins` and `scale_range`
+            self.register_buffer("centers", torch.linspace(*self.scale_range, bins), persistent=False)
 
     @property
     def bin_width(self) -> float:
-        lo, hi = self.LOG_SCALE
+        lo, hi = self.scale_range
         return (hi - lo) / (self.bins - 1)
 
     def log_probs(self, token: torch.Tensor) -> torch.Tensor:
@@ -98,7 +103,7 @@ class ScaleReadoutHead(nn.Module):
         out = self.net(token.float())
         if self.outputs == 1:
             return out
-        lo, hi = self.LOG_SIGMA
+        lo, hi = self.sigma_range
         log_sigma = lo + F.softplus(out[..., 1:] - lo)
         log_sigma = hi - F.softplus(hi - log_sigma)
         return torch.cat([out[..., :1], log_sigma], dim=-1)
@@ -206,6 +211,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         scale_carry_readout=False,
         scale_sigma=False,
         scale_bins=0,
+        scale_range=(-4.0, 4.0),
+        scale_sigma_range=(-9.2, 5.0),
         ray_head=False,
     ):
         """scale_*: the optional scale token (depth_cond ScaleTokenCfg). Off:
@@ -218,7 +225,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         output, the log sigma of a Gaussian belief (ScaleReadoutHead), which
         a carried readout then includes; scale_bins = K > 0 makes the readout
         a K-bin histogram over the log scale instead, a carried readout its K
-        probabilities.
+        probabilities; scale_range is the log scale its bins span,
+        scale_sigma_range the bounds of a Gaussian's log sigma.
         ray_head: the per-patch ray direction head (depth_cond RayHeadCfg)."""
         super().__init__()
         if scale_factorised and not scale_readout:
@@ -245,7 +253,13 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         self.depth_head = DPTHead(dim_in=2 * embed_dim, output_dim=2, activation="exp", conf_activation="expp1")
         self.track_head = TrackHead(dim_in=2 * embed_dim, patch_size=patch_size)
         self.scale_head = (
-            ScaleReadoutHead(2 * embed_dim, sigma=scale_sigma, bins=scale_bins)
+            ScaleReadoutHead(
+                2 * embed_dim,
+                sigma=scale_sigma,
+                bins=scale_bins,
+                scale_range=scale_range,
+                sigma_range=scale_sigma_range,
+            )
             if scale_readout else None
         )
         self.scale_factorised = scale_factorised

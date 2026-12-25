@@ -62,7 +62,8 @@
 #        (CLIP=128). Arm 15 is its 16-frame TAIL control.
 #
 # Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
-# the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
+# the MEDIAN_LOG target. Its run e17ca03902b0a284 is from before Virtual KITTI
+# 2 joined the mixture (below): rerun arm 2 with them.
 #
 # Arms 6-7 (2026-12-18) draw each cut clip's dropout shape from TAIL, LATE, GAP
 # and PERIODIC (train.depth_dropout_kinds) at equal weight
@@ -127,7 +128,9 @@
 # same FAULTS.
 #
 # Virtual KITTI 2 is in every training mixture, with TartanAir's share of an
-# epoch: driving scenes, the only ones in the mixture.
+# epoch: driving scenes, the only ones in the mixture. A run from before it
+# (2026-12-23) was trained on other data: no arm is compared with one, every
+# arm of a comparison is rerun.
 #
 # DENSITY_RANGE="<lowest> <highest>" (unset: every clip at 5%) is
 # --train.depth-density-range for any arm: each training clip is fed sparse
@@ -180,8 +183,9 @@
 # pass (2026-11-02, runs 5637ae59 / f085e1af / d8849db1 / d867c3ad) used
 # LOG_MEAN, the log of the mean depth, which far pixels dominate; the drift
 # metric is a MEDIAN log ratio. The default is now MEDIAN_LOG (the pooled
-# median log depth), and arms 1-3 are rerun with it (2026-11-09); arm 0 has
-# no readout and needs no rerun.
+# median log depth), and arms 1-3 were rerun with it (2026-11-09); arm 0 has
+# no readout, so the target did not touch it. (All four predate Virtual KITTI
+# 2 in the mixture, above.)
 #
 # Contrasts: 3 vs 0 = an extra (supervised) token, which also moves the
 # pretrained output from step 0 (it starts as a copy of register 0); 1 vs 3 =

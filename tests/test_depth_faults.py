@@ -9,15 +9,22 @@ import math
 import pytest
 import torch
 
-from streamvggt.depth_cond.config import DepthFault, FaultPlacement, TrainCondCfg
+from streamvggt.depth_cond.config import (
+    DepthFault,
+    FaultPlacement,
+    FaultRangesCfg,
+    TrainCondCfg,
+    experiment_manifest,
+)
 from streamvggt.depth_cond.faults import (
-    RANGES,
     apply_faults,
     fault_depth,
     surface_regions,
 )
 
 S, H, W, FOCAL = 6, 48, 64, 40.0
+RANGES = FaultRangesCfg()  # the defaults a call without `ranges` draws from
+ONE_REGION = FaultRangesCfg(regions=(1, 1))
 
 
 def _clip(batch: int = 1, slide: float = 0.05) -> list[dict]:
@@ -92,7 +99,7 @@ def test_a_surface_region_stays_on_its_surface_as_the_camera_moves():
     views = _clip(slide=0.1)
     regions = surface_regions(views, 0)
     assert regions
-    limit = 2 * RANGES["radius"][1] * 2.0  # a ball's diameter at the largest radius
+    limit = 2 * RANGES.radius[1] * 2.0  # a ball's diameter at the largest radius
     moved = False
     for region in regions:
         inside = torch.cat(
@@ -123,7 +130,7 @@ def test_the_frame_placement_draws_a_region_on_every_frame():
     views = _clip(slide=0.1)
     regions = surface_regions(views, 0, FaultPlacement.FRAME)
     assert regions
-    limit = 2 * RANGES["radius"][1] * 2.0
+    limit = 2 * RANGES.radius[1] * 2.0
     for region in regions:
         assert bool(region.flatten(1).any(dim=1).all())  # one on every frame
         centres = []
@@ -151,11 +158,7 @@ def test_the_placements_remove_a_like_share_of_a_frame():
 def test_a_frame_placed_bias_has_a_factor_for_every_frame():
     torch.manual_seed(3)
     views = _clip()
-    regions, RANGES["regions"] = RANGES["regions"], (1, 1)
-    try:
-        apply_faults(views, 0, [DepthFault.SURFACE_BIAS], FaultPlacement.FRAME)
-    finally:
-        RANGES["regions"] = regions
+    apply_faults(views, 0, [DepthFault.SURFACE_BIAS], FaultPlacement.FRAME, ONE_REGION)
     ratio = (_values(views) / _gt(views)).log()
     factors = []
     for t in range(S):
@@ -178,15 +181,11 @@ def test_a_surface_bias_scales_the_region_by_one_factor():
     torch.manual_seed(3)
     views = _clip()
     # one region, so that the changed pixels carry one factor
-    regions, RANGES["regions"] = RANGES["regions"], (1, 1)
-    try:
-        apply_faults(views, 0, [DepthFault.SURFACE_BIAS])
-    finally:
-        RANGES["regions"] = regions
+    apply_faults(views, 0, [DepthFault.SURFACE_BIAS], ranges=ONE_REGION)
     ratio = (_values(views) / _gt(views)).log()
     changed = ratio.abs() > 1e-6
     assert bool(_fed(views).all()) and bool(changed.any())
-    lo, hi = RANGES["surface_bias"]
+    lo, hi = RANGES.surface_bias
     assert lo - 1e-4 <= float(ratio[changed].min())
     assert float(ratio[changed].max()) <= hi + 1e-4
     assert float(ratio[changed].max() - ratio[changed].min()) < 1e-4
@@ -207,7 +206,7 @@ def test_the_range_limit_removes_the_far_depth_on_every_frame():
     apply_faults(views, 0, [DepthFault.RANGE])
     fed, gt = _fed(views), _gt(views)
     removed = float((~fed).float().mean())
-    lo, hi = RANGES["range_quantile"]
+    lo, hi = RANGES.range_quantile
     assert 1 - hi - 0.05 <= removed <= 1 - lo + 0.05
     assert float(gt[fed].max()) < float(gt[~fed].min())  # one distance decides
     assert all(torch.equal(m, fed[0]) for m in fed)  # on every frame
@@ -225,7 +224,7 @@ def test_boundary_errors_sit_on_both_sides_of_a_depth_edge():
     # the object reads the wall on one side, the wall the object on the other
     assert bool((gt[changed] == 1.0).any()) and bool((gt[changed] == 2.0).any())
     assert bool((values[changed] > 1.0).all()) and bool((values[changed] < 2.0).all())
-    reach = RANGES["boundary_shift"][1]
+    reach = RANGES.boundary_shift[1]
     for t in range(S):
         rows, columns = changed[t].nonzero().unbind(1)
         for surface in (1.0, 2.0):  # within reach of both surfaces
@@ -241,7 +240,7 @@ def test_outliers_are_few_and_from_the_frame():
     apply_faults(views, 0, [DepthFault.OUTLIER])
     values, gt = _values(views), _gt(views)
     changed = values != gt
-    assert float(changed.float().mean()) <= RANGES["outlier_fraction"][1] + 0.01
+    assert float(changed.float().mean()) <= RANGES.outlier_fraction[1] + 0.01
     assert bool((values >= 1.0).all()) and bool((values <= 2.0).all())
 
 
@@ -253,7 +252,7 @@ def test_speckle_grows_with_the_depth():
     gt = _gt(views)
     near, far = error[gt == 1.0].std(), error[gt == 2.0].std()
     assert float(far) > 1.5 * float(near) > 0
-    assert float(far) <= RANGES["speckle"][1] * 1.2
+    assert float(far) <= RANGES.speckle[1] * 1.2
     assert abs(float(error.mean())) < 0.01
 
 
@@ -274,7 +273,7 @@ def test_speckle_stops_growing_at_the_cap():
     error = (_values(views) / _gt(views)).log()
     gt = _gt(views)
     ratio = float(error[gt == 16.0].std() / error[gt == 1.0].std())
-    assert abs(ratio - RANGES["speckle_growth"]) < 0.4
+    assert abs(ratio - RANGES.speckle_growth) < 0.4
 
 
 def test_the_surface_faults_need_world_points():
@@ -299,6 +298,32 @@ def test_a_faulty_clip_leaves_the_others_of_its_batch_alone():
         ]
     ).any(0)
     assert int(touched.sum()) <= count
+
+
+def test_the_fault_ranges_are_settings_of_the_run():
+    # read by the faults: a speckle of exactly 0 leaves the values alone
+    views = _clip()
+    quiet = FaultRangesCfg(speckle=(0.0, 0.0))
+    assert fault_depth(views, 1.0, [DepthFault.SPECKLE], ranges=quiet) == 1
+    assert torch.equal(_values(views), _gt(views))
+    # hashed with the run, one key per range
+    wide = TrainCondCfg(depth_fault_ranges=FaultRangesCfg(radius=(0.1, 0.8)))
+    wide.validate()
+    manifest = experiment_manifest(wide)
+    assert manifest["depth_fault_ranges.radius"] == [0.1, 0.8]
+    assert manifest != experiment_manifest(TrainCondCfg())
+    # a dict of lists after a round trip through a checkpoint; a checkpoint
+    # from before the ranges were settings has none and gets the defaults
+    saved = {"radius": [0.1, 0.8], "regions": [2, 3]}
+    back = TrainCondCfg(depth_fault_ranges=saved)
+    back.validate()
+    assert back.depth_fault_ranges.radius == (0.1, 0.8)
+    assert back.depth_fault_ranges.regions == (2, 3)
+    assert back.depth_fault_ranges.speckle == RANGES.speckle
+    with pytest.raises(ValueError, match="radius"):
+        TrainCondCfg(depth_fault_ranges={"radius": [0.4, 0.1]}).validate()
+    with pytest.raises(ValueError, match="regions"):
+        TrainCondCfg(depth_fault_ranges={"regions": [0, 2]}).validate()
 
 
 def test_the_fault_settings_are_checked():

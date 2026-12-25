@@ -969,6 +969,7 @@ def train_loop(
                 mcfg.train.depth_fault_p,
                 mcfg.train.depth_fault_kinds,
                 mcfg.train.depth_fault_placement,
+                mcfg.train.depth_fault_ranges,
             )
             # training batches only: validation keeps every frame fed
             withhold_depth(
@@ -1067,8 +1068,8 @@ def train_loop(
                             )
                             if st.bins:
                                 # targets the histogram cannot say: two_hot
-                                # puts them on its end bin, a scale of
-                                # e^-4 or e^4, whatever they are
+                                # puts them on its end bin (an end of
+                                # scale_token.log_scale_range), whatever they are
                                 centers = unwrapped_model.model.scale_head.centers
                                 outside = (t[ok] < centers[0]) | (t[ok] > centers[-1])
                                 details["scale_target_outside"] = outside.float().mean()
@@ -1078,8 +1079,8 @@ def train_loop(
                         )
                         sigma = log_sigma.detach().exp()
                         details["scale_sigma_mean"] = sigma.mean()
-                        # against the head's lower bound (ScaleReadoutHead
-                        # .LOG_SIGMA, 1e-4; for a histogram 0.41 of a bin):
+                        # against the head's lower bound (scale_token
+                        # .log_sigma_range, 1e-4; for a histogram 0.41 of a bin):
                         # a sigma resting on it is not a belief
                         details["scale_sigma_min"] = sigma.min()
                 if mcfg.ray_head.enabled:

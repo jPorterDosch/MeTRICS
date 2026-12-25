@@ -29,6 +29,7 @@ from streamvggt.depth_cond.config import (
     ScaleTarget,
     ScaleTokenCfg,
     TrainCondCfg,
+    experiment_manifest,
 )
 from streamvggt.depth_cond.model import MetricStreamVGGT
 from streamvggt.depth_cond.scale_token import (
@@ -270,6 +271,8 @@ def metric_model(monkeypatch, scale: ScaleTokenCfg, window=None, ray=None):
         scale_carry_readout=False,
         scale_sigma=False,
         scale_bins=0,
+        scale_range=(-4.0, 4.0),
+        scale_sigma_range=(-9.2, 5.0),
         ray_head=False,
     ):
         m = tiny(
@@ -884,7 +887,7 @@ def test_sigma_head_adds_a_log_sigma_and_leaves_the_mean_alone():
     token = torch.randn(3, 4, 2 * DIM)
     out = belief.belief(token)
     assert out.shape == (3, 4, 2) and torch.equal(belief(token), out[..., 0])
-    lo, hi = ScaleReadoutHead.LOG_SIGMA
+    lo, hi = belief.sigma_range
     with torch.no_grad():
         belief.net[-1].bias[1] = 50.0
     assert abs(float(belief.belief(token)[..., 1].max()) - hi) < 1e-4 and lo < hi
@@ -1010,10 +1013,29 @@ def test_probe_needs_a_carried_belief():
 
 
 # --- scale belief, chunk 5a: a histogram belief over the log scale ---
+def test_the_ranges_of_a_belief_are_the_runs_settings():
+    head = ScaleReadoutHead(2 * DIM, hidden=8, bins=5, scale_range=(-2.0, 6.0))
+    assert head.centers.tolist() == [-2.0, 0.0, 2.0, 4.0, 6.0]
+    assert math.isclose(head.bin_width, 2.0)
+    belief = ScaleReadoutHead(2 * DIM, hidden=8, sigma=True, sigma_range=(-1.0, 1.0))
+    with torch.no_grad():
+        belief.net[-1].bias[1] = 50.0
+    assert abs(float(belief.belief(torch.randn(3, 2 * DIM))[..., 1].max()) - 1.0) < 1e-4
+    # a list after a round trip through a checkpoint; hashed with the run
+    cfg = ScaleTokenCfg(log_scale_range=[-2, 6], log_sigma_range=[-1, 1])
+    cfg.validate()
+    assert cfg.log_scale_range == (-2.0, 6.0) and cfg.log_sigma_range == (-1.0, 1.0)
+    manifest = experiment_manifest(MetricCfg(scale_token=cfg))
+    assert manifest["scale_token.log_scale_range"] == [-2.0, 6.0]
+    assert manifest["scale_token.log_sigma_range"] == [-1.0, 1.0]
+    with pytest.raises(ValueError, match="log_scale_range"):
+        ScaleTokenCfg(log_scale_range=(4.0, 4.0)).validate()
+
+
 def test_histogram_head_is_a_distribution_whose_mean_is_the_readout():
     head = ScaleReadoutHead(2 * DIM, hidden=8, bins=33)
     token = torch.randn(3, 4, 2 * DIM)
-    lo, hi = ScaleReadoutHead.LOG_SCALE
+    lo, hi = head.scale_range
     assert head.outputs == 33 and float(head.centers[0]) == lo
     assert float(head.centers[-1]) == hi and "centers" not in head.state_dict()
     # a new head: the uniform histogram, readout 0 as the other heads start

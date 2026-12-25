@@ -54,6 +54,8 @@ class MetricStreamVGGT(nn.Module):
             scale_carry_readout=st.enabled and st.carry is ScaleCarry.READOUT,
             scale_sigma=st.enabled and st.sigma,
             scale_bins=st.bins if st.enabled else 0,
+            scale_range=st.log_scale_range,
+            scale_sigma_range=st.log_sigma_range,
             ray_head=cfg.ray_head.enabled,
         )
 

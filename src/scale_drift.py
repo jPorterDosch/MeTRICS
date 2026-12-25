@@ -404,6 +404,11 @@ OVGGT_PREFIX = "ovggt:"
 CACHE_ARM_SOURCES = ("infinite_vggt", "ovggt")
 
 
+# {run: its checkpoint file and how far its training had got} of every run
+# loaded (load_curve_model), for summary.json
+TRAINED: dict[str, dict] = {}
+
+
 def load_curve_model(
     curve: Curve, base_ckpt: str, device: torch.device, ovggt_budget: int | None = None
 ):
@@ -440,9 +445,12 @@ def load_curve_model(
 
         run_dir = curve.source[len(OVGGT_PREFIX) :]
         if ovggt_budget is None:  # OVGGT's own default
-            ovggt, metric, amp = ovggt_cache.load(run_dir, device)
+            ovggt, metric, amp, trained = ovggt_cache.load(run_dir, device)
         else:
-            ovggt, metric, amp = ovggt_cache.load(run_dir, device, ovggt_budget)
+            ovggt, metric, amp, trained = ovggt_cache.load(
+                run_dir, device, ovggt_budget
+            )
+        TRAINED[curve.source] = trained
         return (ovggt, metric), amp
     # the streaming loop calls the aggregator directly, never with a cache key
     run = load_run_model(curve.source, "last", device, encoder_cache=False)
@@ -587,10 +595,6 @@ def frame_scales(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray) -> np.nda
             out[i] = float(np.median(gt[i][m] / pred[i][m]))
     return out
 
-
-# {run: its checkpoint file and how far its training had got} of every run
-# loaded (load_curve_model), for summary.json
-TRAINED: dict[str, dict] = {}
 
 MEASUREMENTS = ("log_gm", "z_log", "z_var", "z_n", "z_patches", "oracle_log")
 

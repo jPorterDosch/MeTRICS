@@ -41,7 +41,8 @@ behaves over the frames of a clip:
       SPECKLE        every fed pixel x exp(sigma eps), sigma growing with
                      the depth, up to a cap
 
-The strengths are drawn per clip from the ranges of RANGES. They are wide on
+The strengths are drawn per clip from the ranges of config.FaultRangesCfg
+(train.depth_fault_ranges, hashed with the run). They are wide on
 purpose and not fitted to a sensor: the point is that the model meets every
 kind at many strengths, not that it meets one device.
 
@@ -67,36 +68,7 @@ import math
 
 import torch
 
-from .config import DepthFault, FaultPlacement
-
-# What a faulty clip draws its strengths from, uniformly (integers included).
-# Only the OUTLIER numbers come from a paper; the rest are chosen wide and
-# have no measurement behind them.
-RANGES = {
-    # odds that a faulty clip carries a given kind (at least one always)
-    "kind_odds": 0.5,
-    # surface regions per clip, and each one's radius as a share of the median
-    # depth of the frame its centre is drawn on
-    "regions": (1, 4),
-    "radius": (0.05, 0.4),
-    # log factor of a SURFACE_BIAS region: half to twice the depth
-    "surface_bias": (-0.7, 0.7),
-    # RANGE: the quantile of the clip's GT depth the sensor reaches
-    "range_quantile": (0.3, 0.9),
-    # BOUNDARY: pixels between a pixel and the one it reads, and the log
-    # depth ratio from which two neighbours count as two surfaces
-    "boundary_shift": (1, 8),
-    "boundary_edge": 0.1,
-    # OUTLIER: share of the fed pixels (0-5% and the 5th-95th percentile of
-    # the frame's depth are OMNI-DC's, arXiv 2411.19278 appendix F.2)
-    "outlier_fraction": (0.0, 0.05),
-    "outlier_quantiles": (0.05, 0.95),
-    # SPECKLE: sigma of the log depth at the frame's median depth. It grows
-    # in proportion to the depth, up to speckle_growth x that sigma: without
-    # the cap the far pixels of an outdoor frame are fed noise only
-    "speckle": (0.005, 0.05),
-    "speckle_growth": 4.0,
-}
+from .config import DepthFault, FaultPlacement, FaultRangesCfg
 
 
 def _uniform(lo: float, hi: float, device) -> float:
@@ -120,7 +92,9 @@ def _depth(view: dict) -> torch.Tensor:
     return depth[..., 0] if depth.dim() == 4 else depth
 
 
-def _ball(views: list[dict], b: int, t: int) -> tuple[torch.Tensor, float] | None:
+def _ball(
+    views: list[dict], b: int, t: int, ranges: FaultRangesCfg
+) -> tuple[torch.Tensor, float] | None:
     """Centre (a world point) and radius of a ball drawn on frame `t` of clip
     `b`: on a random GT pixel, the radius a share of the frame's median
     depth. None for a frame without a valid GT pixel.
@@ -138,7 +112,7 @@ def _ball(views: list[dict], b: int, t: int) -> tuple[torch.Tensor, float] | Non
         return None
     spots = valid.nonzero()
     y, x = spots[_integer(0, len(spots) - 1, device)]
-    radius = _uniform(*RANGES["radius"], device) * float(
+    radius = _uniform(*ranges.radius, device) * float(
         _depth(views[t])[b][valid].median()
     )
     return views[t]["pts3d"][b, y, x], radius
@@ -150,9 +124,13 @@ def _inside(view: dict, b: int, centre: torch.Tensor, radius: float) -> torch.Te
 
 
 def surface_regions(
-    views: list[dict], b: int, placement: FaultPlacement = FaultPlacement.WORLD
+    views: list[dict],
+    b: int,
+    placement: FaultPlacement = FaultPlacement.WORLD,
+    ranges: FaultRangesCfg | None = None,
 ) -> list[torch.Tensor]:
-    """[S, H, W] bool masks, one per region drawn for clip `b`.
+    """[S, H, W] bool masks, one per region drawn for clip `b`; `ranges`
+    (None: the defaults) gives how many and how large.
 
     WORLD  a ball drawn on a random frame: the pixels of every frame whose
            world point lies in it
@@ -162,12 +140,13 @@ def surface_regions(
 
     A frame without a valid GT pixel gives no ball: no region under WORLD and
     IMAGE, an empty mask for that frame under FRAME."""
+    ranges = ranges or FaultRangesCfg()
     device = views[0]["sparse_depth"].device
     S = len(views)
     regions = []
-    for _ in range(_integer(*RANGES["regions"], device)):
+    for _ in range(_integer(*ranges.regions, device)):
         if placement == FaultPlacement.FRAME:
-            balls = [_ball(views, b, t) for t in range(S)]
+            balls = [_ball(views, b, t, ranges) for t in range(S)]
             masks = [
                 torch.zeros_like(_depth(v)[b], dtype=torch.bool)
                 if ball is None
@@ -176,7 +155,7 @@ def surface_regions(
             ]
         else:
             t = _integer(0, S - 1, device)
-            ball = _ball(views, b, t)
+            ball = _ball(views, b, t, ranges)
             if ball is None:
                 continue
             if placement == FaultPlacement.IMAGE:
@@ -209,10 +188,13 @@ def apply_faults(
     b: int,
     kinds: list[DepthFault],
     placement: FaultPlacement = FaultPlacement.WORLD,
+    ranges: FaultRangesCfg | None = None,
 ) -> None:
     """Every fault of `kinds` on clip `b` of the batch, in place, strengths
-    drawn from RANGES. Removal first, then the values of what is left.
-    `placement` is where the SURFACE regions stay over the clip."""
+    drawn from `ranges` (None: the defaults). Removal first, then the values
+    of what is left. `placement` is where the SURFACE regions stay over the
+    clip."""
+    ranges = ranges or FaultRangesCfg()
     device = views[0]["sparse_depth"].device
     S = len(views)
     depth = torch.stack([v["sparse_depth"][b] for v in views]).clone()  # [S,H,W]
@@ -229,21 +211,21 @@ def apply_faults(
         )
 
     if DepthFault.SURFACE_HOLE in kinds:
-        for region in surface_regions(views, b, placement):
+        for region in surface_regions(views, b, placement, ranges):
             fed &= ~region
     if DepthFault.RANGE in kinds and (gt > 0).any():
-        reach = _quantile(gt[gt > 0], _uniform(*RANGES["range_quantile"], device))
+        reach = _quantile(gt[gt > 0], _uniform(*ranges.range_quantile, device))
         fed &= gt <= reach
 
     if DepthFault.SURFACE_BIAS in kinds:
-        lo, hi = RANGES["surface_bias"]
+        lo, hi = ranges.surface_bias
         # one factor per region, or per frame where the region is per frame
         draws = S if placement == FaultPlacement.FRAME else 1
-        for region in surface_regions(views, b, placement):
+        for region in surface_regions(views, b, placement, ranges):
             log_factor = lo + (hi - lo) * torch.rand(draws, 1, 1, device=device)
             depth = torch.where(region, depth * log_factor.exp().to(depth), depth)
     if DepthFault.BOUNDARY in kinds:
-        shift = _integer(*RANGES["boundary_shift"], device)
+        shift = _integer(*ranges.boundary_shift, device)
         angle = _uniform(0.0, 2.0 * math.pi, device)
         dy, dx = round(shift * math.sin(angle)), round(shift * math.cos(angle))
         for t in range(S):
@@ -252,26 +234,26 @@ def apply_faults(
             # either way across the edge: far depth on the near surface on
             # one side of an object, near depth on the far one on the other
             step = (other.clamp_min(1e-6) / own).log().abs()
-            hit = (gt[t] > 0) & (other > 0) & (step > RANGES["boundary_edge"])
+            hit = (gt[t] > 0) & (other > 0) & (step > ranges.boundary_edge)
             mix = torch.rand(gt[t].shape, device=device)  # 0 own .. 1 the other
             between = own ** (1 - mix) * other.clamp_min(1e-6) ** mix
             depth[t] = torch.where(hit, between, depth[t])
     if DepthFault.OUTLIER in kinds:
-        fraction = _uniform(*RANGES["outlier_fraction"], device)
+        fraction = _uniform(*ranges.outlier_fraction, device)
         for t in range(S):
             if not fed[t].any():
                 continue
-            lo, hi = _quantile(depth[t][fed[t]], RANGES["outlier_quantiles"])
+            lo, hi = _quantile(depth[t][fed[t]], ranges.outlier_quantiles)
             hit = torch.rand(depth[t].shape, device=device) < fraction
             value = lo + (hi - lo) * torch.rand(depth[t].shape, device=device)
             depth[t] = torch.where(hit, value.to(depth), depth[t])
     if DepthFault.SPECKLE in kinds:
-        sigma = _uniform(*RANGES["speckle"], device)
+        sigma = _uniform(*ranges.speckle, device)
         for t in range(S):
             if not fed[t].any():
                 continue
             relative = gt[t] / gt[t][fed[t]].median().clamp_min(1e-6)
-            relative = relative.clamp(max=RANGES["speckle_growth"])
+            relative = relative.clamp(max=ranges.speckle_growth)
             depth[t] = depth[t] * torch.exp(
                 sigma * relative * torch.randn_like(depth[t])
             )
@@ -287,14 +269,17 @@ def fault_depth(
     p: float,
     kinds: list[DepthFault],
     placement: FaultPlacement = FaultPlacement.WORLD,
+    ranges: FaultRangesCfg | None = None,
 ) -> int:
     """With probability `p` per clip, corrupt its fed sparse depth with a
     random non-empty subset of `kinds` (each kind in with odds
-    RANGES["kind_odds"]), the SURFACE regions placed by `placement`. In
+    ranges.kind_odds), the SURFACE regions placed by `placement`, the
+    strengths drawn from `ranges` (None: the defaults). In
     place; returns the number of clips corrupted. The views' fed tensors are
     replaced by copies first, so nothing shared with the GT is written to."""
     kinds = [DepthFault(k) for k in kinds]
     placement = FaultPlacement(placement)
+    ranges = ranges or FaultRangesCfg()
     if p <= 0 or not kinds or "sparse_depth" not in views[0]:
         return 0
     B = views[0]["sparse_depth"].shape[0]
@@ -306,9 +291,9 @@ def fault_depth(
         view["sparse_depth"] = view["sparse_depth"].clone()
         view["sparse_depth_mask"] = view["sparse_depth_mask"].clone()
     for b in faulty.nonzero().flatten().tolist():
-        odds = RANGES["kind_odds"]
+        odds = ranges.kind_odds
         chosen = [k for k in kinds if float(torch.rand((), device=device)) < odds]
         if not chosen:
             chosen = [kinds[_integer(0, len(kinds) - 1, device)]]
-        apply_faults(views, b, chosen, placement)
+        apply_faults(views, b, chosen, placement, ranges)
     return int(faulty.sum())

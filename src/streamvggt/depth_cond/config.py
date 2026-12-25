@@ -445,6 +445,88 @@ class EncoderCacheCfg:
             raise ValueError("encoder_cache.enabled=True requires encoder_cache.dir")
 
 
+def _pair(name: str, value) -> tuple[float, float]:
+    """`value` as (lowest, highest): a list after a round trip through a
+    checkpoint or a manifest."""
+    pair = tuple(value)
+    if len(pair) != 2 or not pair[0] <= pair[1]:
+        raise ValueError(f"{name} takes the lowest and the highest value, got {value}")
+    return pair
+
+
+@dataclass
+class FaultRangesCfg:
+    """What a faulty training clip draws the strengths of its faults from
+    (faults.fault_depth), uniformly, integers included. Only the OUTLIER
+    numbers come from a paper; the rest are chosen wide and have no
+    measurement behind them. Part of the hashed manifest: a run with other
+    ranges is another experiment."""
+
+    # odds that a faulty clip carries a given kind (at least one always)
+    kind_odds: float = 0.5
+    # surface regions per clip, and each one's radius as a share of the median
+    # depth of the frame its centre is drawn on
+    regions: tuple[int, int] = (1, 4)
+    radius: tuple[float, float] = (0.05, 0.4)
+    # log factor of a SURFACE_BIAS region: half to twice the depth
+    surface_bias: tuple[float, float] = (-0.7, 0.7)
+    # RANGE: the quantile of the clip's GT depth the sensor reaches
+    range_quantile: tuple[float, float] = (0.3, 0.9)
+    # BOUNDARY: pixels between a pixel and the one it reads, and the log
+    # depth ratio from which two neighbours count as two surfaces
+    boundary_shift: tuple[int, int] = (1, 8)
+    boundary_edge: float = 0.1
+    # OUTLIER: share of the fed pixels (0-5% and the 5th-95th percentile of
+    # the frame's depth are OMNI-DC's, arXiv 2411.19278 appendix F.2)
+    outlier_fraction: tuple[float, float] = (0.0, 0.05)
+    outlier_quantiles: tuple[float, float] = (0.05, 0.95)
+    # SPECKLE: sigma of the log depth at the frame's median depth. It grows
+    # in proportion to the depth, up to speckle_growth x that sigma: without
+    # the cap the far pixels of an outdoor frame are fed noise only
+    speckle: tuple[float, float] = (0.005, 0.05)
+    speckle_growth: float = 4.0
+
+    def validate(self) -> None:
+        for name in (
+            "regions",
+            "radius",
+            "surface_bias",
+            "range_quantile",
+            "boundary_shift",
+            "outlier_fraction",
+            "outlier_quantiles",
+            "speckle",
+        ):
+            setattr(
+                self,
+                name,
+                _pair(f"train.depth_fault_ranges.{name}", getattr(self, name)),
+            )
+        for name in ("regions", "boundary_shift"):
+            lo, hi = getattr(self, name)
+            if lo != int(lo) or hi != int(hi) or lo < 1:
+                raise ValueError(
+                    f"train.depth_fault_ranges.{name} takes two whole numbers from "
+                    f"1, got {(lo, hi)}"
+                )
+            setattr(self, name, (int(lo), int(hi)))
+        for name in ("range_quantile", "outlier_fraction", "outlier_quantiles"):
+            lo, hi = getattr(self, name)
+            if lo < 0.0 or hi > 1.0:
+                raise ValueError(
+                    f"train.depth_fault_ranges.{name} must lie in [0, 1], got {(lo, hi)}"
+                )
+        if not 0.0 <= self.kind_odds <= 1.0:
+            raise ValueError(
+                f"train.depth_fault_ranges.kind_odds must be in [0, 1], got {self.kind_odds}"
+            )
+        if self.radius[0] <= 0 or self.speckle[0] < 0 or self.speckle_growth <= 0:
+            raise ValueError(
+                "train.depth_fault_ranges: radius and speckle_growth must be "
+                "positive, speckle non-negative"
+            )
+
+
 @dataclass
 class TrainCondCfg:
     grad_checkpoint: bool = True
@@ -500,6 +582,8 @@ class TrainCondCfg:
     # Where the SURFACE regions stay over the clip. WORLD is the fault; IMAGE
     # and FRAME are its controls, with the same regions on any one frame.
     depth_fault_placement: FaultPlacement = FaultPlacement.WORLD
+    # What a faulty clip draws the strengths of its faults from.
+    depth_fault_ranges: FaultRangesCfg = field(default_factory=FaultRangesCfg)
     # Lowest and highest share of the patches a training clip is fed sparse
     # depth on. A clip draws one share for all its frames, log-uniform over
     # the range (sparse.draw_mask_ratio), in place of the one share
@@ -527,6 +611,10 @@ class TrainCondCfg:
         self.depth_dropout_kinds = [DepthDropout(k) for k in self.depth_dropout_kinds]
         self.depth_fault_kinds = [DepthFault(k) for k in self.depth_fault_kinds]
         self.depth_fault_placement = FaultPlacement(self.depth_fault_placement)
+        if isinstance(self.depth_fault_ranges, dict):
+            # a dict after a round trip through a checkpoint
+            self.depth_fault_ranges = FaultRangesCfg(**self.depth_fault_ranges)
+        self.depth_fault_ranges.validate()
         if not 0.0 <= self.depth_fault_p <= 1.0:
             raise ValueError(
                 f"train.depth_fault_p must be in [0, 1], got {self.depth_fault_p}"
@@ -616,14 +704,35 @@ class ScaleTokenCfg:
     # still uses the mean. With carry=readout the state is (mean, log sigma).
     sigma: bool = False
     # K > 0: the readout is a histogram belief over the log scale instead, K
-    # fixed bins evenly spaced over ScaleReadoutHead.LOG_SCALE (log scale -4
-    # .. 4). The readout loss is the cross entropy against the target spread
+    # fixed bins evenly spaced over log_scale_range. The readout loss is the cross entropy against the target spread
     # over its two nearest bin centres (scale_token.scale_readout_loss); the
     # output uses the histogram's mean. With carry=readout the state is the K
     # probabilities. Not with `sigma`.
     bins: int = 0
+    # the bin centres of a histogram span this range of log scale: a frame
+    # whose geometric-mean depth is 1.8 cm .. 55 m. Symmetric, so the uniform
+    # histogram of a new head has mean 0, as the other heads start. A target
+    # outside it is trained as the end bin (train log: scale_target_outside).
+    log_scale_range: tuple[float, float] = (-4.0, 4.0)
+    # log sigma of a Gaussian belief is kept in this range, softly: 1e-4 (a
+    # scale known to 0.01%, well under the 0.3% a fit to the fed depth
+    # reaches) .. 150
+    log_sigma_range: tuple[float, float] = (-9.2, 5.0)
 
     def validate(self) -> None:
+        self.log_scale_range = _pair(
+            "scale_token.log_scale_range", self.log_scale_range
+        )
+        self.log_sigma_range = _pair(
+            "scale_token.log_sigma_range", self.log_sigma_range
+        )
+        for name in ("log_scale_range", "log_sigma_range"):
+            lo, hi = getattr(self, name)
+            if not lo < hi:
+                raise ValueError(
+                    f"scale_token.{name} needs lowest < highest, got {(lo, hi)}"
+                )
+            setattr(self, name, (float(lo), float(hi)))
         self.readout = ScaleReadout(self.readout)
         self.target = ScaleTarget(self.target)
         self.carry = ScaleCarry(self.carry)
