@@ -446,6 +446,7 @@ def load_curve_model(
         return (ovggt, metric), amp
     # the streaming loop calls the aggregator directly, never with a cache key
     run = load_run_model(curve.source, "last", device, encoder_cache=False)
+    TRAINED[curve.source] = {"checkpoint": str(run.ckpt_path), **run.trained}
     return run.model, bool(run.raw.get("amp", 1))
 
 
@@ -586,6 +587,10 @@ def frame_scales(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray) -> np.nda
             out[i] = float(np.median(gt[i][m] / pred[i][m]))
     return out
 
+
+# {run: its checkpoint file and how far its training had got} of every run
+# loaded (load_curve_model), for summary.json
+TRAINED: dict[str, dict] = {}
 
 MEASUREMENTS = ("log_gm", "z_log", "z_var", "z_n", "z_patches", "oracle_log")
 
@@ -2254,7 +2259,12 @@ def main() -> None:
         default=None,
         help="a finished run's directory: redraw it into --out (CPU, no --curve)",
     )
-    ap.add_argument("--window", type=int, default=20, help="KV cache window (frames)")
+    ap.add_argument(
+        "--window",
+        type=int,
+        default=8,
+        help="KV cache window (frames); 8 is what the runs train with",
+    )
     ap.add_argument(
         "--ref-frames", type=int, default=20, help="dropout: reference frames for s_ref"
     )
@@ -2407,6 +2417,7 @@ def main() -> None:
         },
         "cut_frame": clip_len if args.experiment in ("splice", "cut") else None,
         "curve_specs": [vars(c) for c in curves],
+        "trained": TRAINED,
         "commit": PROV.code_fingerprint(),
         "code_files": PROV.loaded_code(),
         "job_id": os.environ.get("SLURM_JOB_ID", "none"),

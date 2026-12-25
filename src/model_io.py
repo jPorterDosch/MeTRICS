@@ -71,6 +71,11 @@ class LoadedRun(NamedTuple):
     """the run's saved config snapshot (sparse simulation switched off)"""
     mcfg: MetricCfg
     ckpt_path: Path
+    trained: dict
+    """how far training had got when the checkpoint was written:
+    `last_finished_epoch` (counted from 0), `step_in_next_epoch` (batches
+    into the epoch after it) and `planned_epochs` (the run's
+    --epochs); None where the checkpoint does not say"""
 
 
 def load_run_model(
@@ -114,8 +119,13 @@ def load_run_model(
         state_dict = {k.replace("module.", ""): v for k, v in ckpt["model"].items()}
         model.load_state_dict(state_dict, strict=True)
         del state_dict
+    trained = {
+        "last_finished_epoch": ckpt.get("epoch"),
+        "step_in_next_epoch": ckpt.get("step"),
+        "planned_epochs": raw.get("epochs"),
+    }
     del ckpt
-    return LoadedRun(model.eval(), raw, mcfg, Path(ckpt_path))
+    return LoadedRun(model.eval(), raw, mcfg, Path(ckpt_path), trained)
 
 
 def load_base_streamvggt(ckpt_path: str):

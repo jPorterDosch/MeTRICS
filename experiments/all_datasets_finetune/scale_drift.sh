@@ -14,7 +14,7 @@
 # =============================================================================
 # Scale drift under depth dropout (src/scale_drift.py): how long the KV cache
 # carries absolute scale once the sparse depth stops. Three curves on the 100
-# ScanNet TAE clips (192 frames each), KV window 20:
+# ScanNet TAE clips (192 frames each), KV window 8 (what the runs train with):
 #
 #   StreamVGGT          the pretrained backbone, RGB only
 #   Ours (dropout @20)  the tube-mask run, 5% sparse depth on frames 0-19,
@@ -44,7 +44,7 @@ REPO=${REPO:-$(git -C "${SLURM_SUBMIT_DIR:-$PWD}" rev-parse --show-toplevel)}
 CK=/lustre/isaac24/proj/UTK0516/metrics_data/checkpoints_jd/metric_all_datasets
 RUN=${RUN:-$CK/50e636145fa9afbb}
 DROP=${DROP:-20}
-WINDOW=${WINDOW:-20}
+WINDOW=${WINDOW:-8}
 MAX_CLIPS=${MAX_CLIPS:-0}
 EXPERIMENT=${EXPERIMENT:-dropout}
 EXTRA=${EXTRA:-}  # passed through, e.g. EXTRA="--sine-periods 8 32"

@@ -409,10 +409,13 @@ def score_sequence(
     mode: str,
     density: float,
     realized: float,
+    sensor: str | None = None,
 ) -> tuple[dict, np.ndarray]:
     """One row: the three protocols for one (sequence, mode, density), plus
     the published-aligned depth, which score_tae_sequence takes so the
-    resize + per-video least squares run once per (sequence, density)."""
+    resize + per-video least squares run once per (sequence, density).
+    `sensor` is what fed the views (bench.sensor; None: a draw from the GT),
+    written into the row."""
     H, W = gt.shape[1:]
     box = views[0].get("gt_box")  # whole-frame input (build_views)
     pred_gt = (
@@ -447,6 +450,7 @@ def score_sequence(
         "mode": mode,
         "density": density,
         "realized_density": realized,
+        "sensor": sensor,
         "frames": int(gt.shape[0]),
         "published": published.as_dict(),
         "sparse_aligned": sparse.as_dict(),
@@ -848,17 +852,20 @@ def run_benchmark(
     step: int,
     amp: bool = True,
     weights: str | None = None,
+    trained: dict | None = None,
 ) -> dict[str, float]:
     """Score every configured dataset and log/write the results. Sequences
     are sharded round-robin over ranks and the per-sequence rows gathered on
     the main process, so a multi-GPU run finishes proportionally faster.
     Sparse draws use cfg.seed / cfg.patch_size, never the run's training
     values; `amp` is the run's own --amp. `weights` names what is scored
-    (checkpoint file, or a description), written into the results."""
+    (checkpoint file, or a description), written into the results, with
+    `trained` (how far its training had got: LoadedRun.trained)."""
     # code and precision of THIS scoring
     provenance = {
         "commit": CODE_AT_IMPORT,
         "weights": weights,
+        "trained": trained,
         **PROV.device_info(),
         "manifests": PROV.manifest_hashes(
             cfg.root,
@@ -946,7 +953,15 @@ def run_benchmark(
                     realized = feed_depth(cfg, views, seq, spec, density, tag, device)
                     pred = predict_on_gt(net, accelerator, views, gt.shape[1:], amp)
                     row, aligned = score_sequence(
-                        spec, seq, gt, views, pred, MODE_STREAM, density, realized
+                        spec,
+                        seq,
+                        gt,
+                        views,
+                        pred,
+                        MODE_STREAM,
+                        density,
+                        realized,
+                        cfg.sensor,
                     )
                     new_rows.append(row)
                     if main_tae:

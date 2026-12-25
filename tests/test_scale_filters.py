@@ -221,6 +221,14 @@ def test_model_belief_is_scored_like_a_filter_belief():
     blind = FE.model_belief(clips, fed)["calibration"]
     assert blind["coverage_90"] < cal["coverage_90"]
     assert blind["crps_mean"] > cal["crps_mean"]
+    # depth that starts late: a filter has no belief before its first
+    # measurement, so the model's is not scored there either
+    for c in clips:
+        c["z"][:5] = NAN
+    late = FE.model_belief(clips, fed)["calibration"]
+    assert late["frames"] == 12 * 55
+    kalman = FE.calibration("kalman", "absolute", {"q": 1e-4}, clips)
+    assert kalman["frames"] == late["frames"]
 
 
 # --- chunk 5b: a histogram readout scored as a histogram ---
@@ -272,6 +280,7 @@ def test_model_histogram_is_scored_as_a_histogram_and_as_its_gaussian():
         clips.append(
             {
                 "m": m,
+                "z": oracle,  # measured on every frame
                 "oracle": oracle,
                 "sigma": np.sqrt(var + (centers[1] - centers[0]) ** 2 / 6),
                 "probs": probs,

@@ -233,6 +233,13 @@ def _calibration(nll: list, crps: list, inside: list) -> dict | None:
     }
 
 
+def _measured(clip: dict) -> np.ndarray:
+    """[S] bool: the frames from the clip's first measurement on. A filter has
+    no belief before it (calibration skips those frames), so the model's own
+    belief is scored on the same frames."""
+    return np.cumsum(np.isfinite(clip["z"])) > 0
+
+
 def r_check(clips) -> dict:
     """Is R_t the variance of z_t - s*_t? Their ratio on the fed frames: 1 if
     the pixel variance over the fed patches says how wrong a measurement of
@@ -280,6 +287,7 @@ def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
     nll, crps, inside = [], [], []
     for c in clips:
         ok = np.isfinite(c["oracle"]) & np.isfinite(c["sigma"]) & np.isfinite(c["m"])
+        ok &= _measured(c)
         for mu, sigma, target in zip(c["m"][ok], c["sigma"][ok], c["oracle"][ok]):
             nll.append(SB.gaussian_nll(mu, sigma, target))
             crps.append(SB.gaussian_crps(mu, sigma, target))
@@ -309,7 +317,7 @@ def model_belief(clips: list[dict], fed: np.ndarray) -> dict | None:
         sigmas = np.sqrt(spread + width**2 / 12)
         for rule, err in errors.items():
             err.append(np.abs(c["oracle"] - (points[rule] + shift)))
-        ok = np.isfinite(c["oracle"]) & np.isfinite(shift)
+        ok = np.isfinite(c["oracle"]) & np.isfinite(shift) & _measured(c)
         for t in np.flatnonzero(ok):
             moved, probs, target = edges + shift[t], c["probs"][t], c["oracle"][t]
             nll.append(SB.histogram_nll(moved, probs, target))

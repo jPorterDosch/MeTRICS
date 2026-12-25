@@ -799,6 +799,11 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
             at_gt=depth,
         )
         row, _ = BE.score_sequence(spec, seq, gt, views, pred, "offline", 0.05, 0.05)
+        self.assertIsNone(row["sensor"])  # a draw from the GT
+        fed = BE.score_sequence(
+            spec, seq, gt, views, pred, "offline", 0.05, 0.05, "points"
+        )[0]
+        self.assertEqual(fed["sensor"], "points")
         self.assertLess(
             row["metric"]["abs_rel"], 1e-6
         )  # the GT-grid copy was used, not the upsampled coarse one
@@ -877,6 +882,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
                     seed=42,
                     overwrite=False,
                     max_sequences=0,
+                    sensor=None,
                 )
                 BB.benchmark(args)
             finally:
@@ -940,6 +946,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
                         seed=42,
                         overwrite=False,
                         max_sequences=1,
+                        sensor=None,
                     )
                 )
             finally:
@@ -979,6 +986,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
                     patch_size=14,
                     seed=42,
                     max_sequences=1,
+                    sensor=None,
                     overwrite=False,
                 )
                 with self.assertRaises(FileExistsError):
@@ -1012,6 +1020,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
             seed=42,
             overwrite=False,
             max_sequences=1,
+            sensor=None,
         )
         with self.assertRaises(R.GateError):
             BB.benchmark(args)
