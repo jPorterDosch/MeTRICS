@@ -7,7 +7,7 @@ observation, and on the frames where depth returns.
     python src/scale_filters_eval.py --run <scale_drift run> --out <dir>
 
 Per curve of the run that has the measurement columns (scale_drift's log_gm,
-z_log, z_var, z_n, oracle_log; a run older than 2026-12-19 has none), the
+z_log, z_var, z_n, z_patches, oracle_log; a run older than 2026-12-24 lacks one), the
 prediction is read as exp(m_t) x shape_t and every filter estimates the
 scale s_t of that shape from the fed frames' measurements z_t. The error of
 an estimate is |s*_t - s_t|, s*_t the oracle scale of the shape on the scored
@@ -51,7 +51,9 @@ from eval import scale_filters as SF  # noqa: E402
 
 ALPHAS = (0.5, 0.7, 0.8, 0.9, 0.95)
 QS = tuple(10.0**e for e in np.arange(-6.0, -1.9, 0.5))  # per-frame variance of s
-R_SCALES = (1.0, 3.0, 10.0, 30.0, 100.0)
+# below 1: sensor points that share a patch count as one sample, and their
+# errors need not be shared (measurement_variance)
+R_SCALES = (0.3, 1.0, 3.0, 10.0, 30.0, 100.0)
 # variance of z_t that its pixels do not show (measurement_variance); 0.01 is
 # a 10% error of the whole frame. Up to 0.1: with a 10% frame noise the
 # beliefs tuned by CRPS chose 0.03 when it was the largest offered.
@@ -72,14 +74,14 @@ LEVEL = 0.9
 
 
 def estimates(kind: str, mode: str, params: dict, clip: dict) -> dict:
-    """One filter on one clip ([S] arrays m, z, z_var, z_n): {"point": [S]
+    """One filter on one clip ([S] arrays m, z, z_var, z_samples): {"point": [S]
     estimate of s_t, plus "var" (Kalman) or "probs" and "edges" (histogram,
     the edges of frame t being edges + shift[t])}."""
     base = clip["m"] if mode == "residual" else np.zeros_like(clip["m"])
     x = clip["z"] - base
     R = SF.measurement_variance(
         clip["z_var"],
-        clip["z_n"],
+        clip["z_samples"],
         params.get("r_scale", 1.0),
         params.get("r_floor", 0.0),
     )
@@ -239,7 +241,7 @@ def r_check(clips) -> dict:
     for c in clips:
         ok = np.isfinite(c["z"]) & np.isfinite(c["oracle"])
         resid += list((c["z"] - c["oracle"])[ok])
-        R += list(SF.measurement_variance(c["z_var"], c["z_n"])[ok])
+        R += list(SF.measurement_variance(c["z_var"], c["z_samples"])[ok])
     if not resid:
         return {}
     resid = np.array(resid)
@@ -390,7 +392,7 @@ def sigma_gain(
         R = float(
             SF.measurement_variance(
                 c["z_var"][frame],
-                c["z_n"][frame],
+                c["z_samples"][frame],
                 params.get("r_scale", 1.0),
                 params.get("r_floor", 0.0),
             )
@@ -542,11 +544,11 @@ def load(run: Path) -> tuple[dict, dict]:
                 "m": v["log_gm"],
                 "z": v["z_log"],
                 "z_var": v["z_var"],
-                "z_n": np.nan_to_num(v["z_n"]),
+                "z_samples": np.nan_to_num(v["z_patches"]),
                 "oracle": v["oracle_log"],
                 # sigma of a Gaussian readout; NaN without one, or before the column
                 "sigma": np.exp(
-                    v.get("readout_log_sigma", np.full(len(v["z_n"]), np.nan))
+                    v.get("readout_log_sigma", np.full(len(v["z_log"]), np.nan))
                 ),
                 "name": name,
                 # a histogram readout's [S, K] bin probabilities; None without

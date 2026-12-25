@@ -87,14 +87,27 @@ def test_histogram_points_differ_on_two_hypotheses():
 
 
 def test_measurement_variance_counts_patches_not_pixels():
-    R = SF.measurement_variance(np.array([0.04, 0.04]), np.array([196 * 4, 10]))
-    np.testing.assert_allclose(
-        R, [0.01, 0.04]
-    )  # 4 patches; under one patch = one sample
-    assert SF.measurement_variance(np.array([0.04]), np.array([196]), 3.0)[0] == 0.12
+    R = SF.measurement_variance(np.array([0.04, 0.04]), np.array([4, 0]))
+    np.testing.assert_allclose(R, [0.01, 0.04])  # 4 patches; never under one sample
+    assert SF.measurement_variance(np.array([0.04]), np.array([1]), 3.0)[0] == 0.12
     # the floor is not divided by the number of patches
-    floored = SF.measurement_variance(np.array([0.04]), np.array([196 * 4]), 1.0, 0.5)
+    floored = SF.measurement_variance(np.array([0.04]), np.array([4]), 1.0, 0.5)
     assert floored[0] == 0.51
+
+
+def test_occupied_patches_count_a_patch_draw_and_isolated_points_alike():
+    fed = np.zeros((42, 58), bool)  # 3 x 4 whole patches and a 2-pixel edge
+    assert SF.occupied_patches(fed) == 0
+    fed[14:28, 0:28] = True  # two whole patches: pixels / 196
+    assert SF.occupied_patches(fed) == fed.sum() / 196 == 2
+    points = np.zeros_like(fed)
+    points[0, 0] = points[13, 13] = True  # two points of one patch: one sample
+    points[0, 14] = points[41, 57] = True  # two more patches, one at the edge
+    assert SF.occupied_patches(points) == 3
+    # the last column of one row is not the first patch of the next row
+    wrap = np.zeros_like(fed)
+    wrap[0, 57] = wrap[14, 0] = True
+    assert SF.occupied_patches(wrap) == 2
 
 
 def test_scale_measurements_split_a_prediction_into_shape_and_scale():
@@ -120,6 +133,8 @@ def test_scale_measurements_split_a_prediction_into_shape_and_scale():
     np.testing.assert_allclose(r["z_log"][:2], r["oracle_log"][:2])
     np.testing.assert_allclose(r["z_var"][:2], 0.0, atol=1e-12)
     np.testing.assert_array_equal(r["z_n"], [40, 20, 0])
+    # 8 x 10 pixels are inside one model patch
+    np.testing.assert_array_equal(r["z_patches"], [1, 1, 0])
     assert np.isnan(r["z_log"][2]) and np.isnan(r["z_var"][2])
 
 
@@ -139,7 +154,7 @@ def _clips(n=12, S=60, bias=0.15, seed=0):
                 "m": m,
                 "z": z,
                 "z_var": np.where(fed, 0.01**2 * 4, NAN),
-                "z_n": np.where(fed, 196.0 * 4, 0.0),
+                "z_samples": np.where(fed, 4.0, 0.0),
                 "oracle": oracle,
                 "sigma": np.full(S, NAN),
             }
@@ -336,7 +351,7 @@ def _probe(gain_of, deltas=(-1.0, 0.0, 1.0), clips=("a", "b", "c"), prior=1.0):
         held[name] = {
             "z": z,
             "z_var": np.full(12, 0.02**2 * 4),
-            "z_n": np.full(12, 196.0 * 4),
+            "z_samples": np.full(12, 4.0),
         }
     return rows, held
 
@@ -367,7 +382,7 @@ def test_sigma_gain_recovers_the_gain_and_whether_it_follows_sigma():
     # frames of unequal R: the reference is pooled as the model's gain is,
     # by what each measurement asked for
     rows, held = _probe(kalman, clips=("a",))
-    held["a"]["z_n"][5] = 196.0  # frame 5: a quarter of the patches, R x 4
+    held["a"]["z_samples"][5] = 1.0  # frame 5: a quarter of the patches, R x 4
     mixed = FE.sigma_gain(rows, held, draws=10)
     asked = (held["a"]["z"][[5, 7, 9]] - 1.0) ** 2
     P = 0.02**2

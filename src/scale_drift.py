@@ -173,6 +173,7 @@ from eval import provenance as PROV  # noqa: E402
 from eval.depth_noise import corrupt, corrupted_share, parse_noise  # noqa: E402
 from eval.protocols import gt_valid_mask  # noqa: E402
 from eval.scale_belief import retention, return_errors  # noqa: E402
+from eval.scale_filters import occupied_patches  # noqa: E402
 from eval.streaming_window import stream_depth  # noqa: E402
 from eval.vda_benchmark import (  # noqa: E402
     SPECS,
@@ -586,7 +587,7 @@ def frame_scales(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray) -> np.nda
     return out
 
 
-MEASUREMENTS = ("log_gm", "z_log", "z_var", "z_n", "oracle_log")
+MEASUREMENTS = ("log_gm", "z_log", "z_var", "z_n", "z_patches", "oracle_log")
 
 
 def scale_measurements(
@@ -603,6 +604,9 @@ def scale_measurements(
       z_log       the scale the frame's fed pixels ask of that shape: mean
                   log(sensor / shape) over them (NaN: none fed)
       z_var, z_n  the variance of those per-pixel log ratios and their count
+      z_patches   the model patches with at least one of those pixels: the
+                  independent samples of z_log (scale_filters'
+                  measurement_variance)
       oracle_log  s* = mean log(GT / shape) over the scored pixels: the best
                   scale for this shape, what a filter's estimate is scored
                   against (NaN: none scored). As shape = P / exp(m), this is
@@ -625,6 +629,7 @@ def scale_measurements(
         out["log_gm"][t] = m
         fed = mask[t] & (depth[t] > 0) & ok
         out["z_n"][t] = fed.sum()
+        out["z_patches"][t] = occupied_patches(fed)
         if fed.any():
             ratio = np.log(depth[t][fed] / pred[t][fed])
             out["z_log"][t] = ratio.mean() + m
@@ -882,6 +887,8 @@ HEADERS = {
         "z_log",
         "z_var",
         "z_n",
+        # absent before 2026-12-24
+        "z_patches",
         "oracle_log",
         # log sigma of a Gaussian readout (stream_depth); absent before 2026-12-21
         "readout_log_sigma",

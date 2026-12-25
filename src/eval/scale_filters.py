@@ -28,20 +28,33 @@ import math
 
 import numpy as np
 
-PATCH_PIXELS = 14 * 14  # fed pixels come in whole patches: one sample each
+PATCH = 14  # side of a model patch, in pixels of the model grid
+
+
+def occupied_patches(fed: np.ndarray) -> int:
+    """How many PATCH x PATCH cells of the [H, W] mask `fed` hold a fed pixel:
+    the samples of measurement_variance. A draw of whole patches gives its
+    number of patches (pixels / 196); a sensor's isolated points give about
+    one each, two points of one patch counting once."""
+    rows, cols = np.nonzero(fed)
+    # the (patch row, patch column) of every fed pixel, each pair kept once
+    patches = np.stack([rows // PATCH, cols // PATCH], axis=1)
+    return len(np.unique(patches, axis=0))
 
 
 def measurement_variance(
-    pixel_var: np.ndarray, pixels: np.ndarray, scale: float = 1.0, floor: float = 0.0
+    pixel_var: np.ndarray, samples: np.ndarray, scale: float = 1.0, floor: float = 0.0
 ):
     """R_t of z_t: the variance of the per-pixel log ratios over the number
-    of independent samples, taken as the fed PATCHES (pixels of one patch
-    share their error). This estimate leaves out what pixels cannot show, so
-    two tuned terms correct it: `scale` multiplies it (fed patches that do
-    not represent the frame), and `floor` adds a variance that no number of
-    pixels averages away (an error shared by the whole frame: a sensor bias,
-    a per-frame scale noise)."""
-    n = np.maximum(pixels / PATCH_PIXELS, 1.0)
+    of independent samples, taken as the PATCHES with a fed pixel
+    (occupied_patches: pixels of one patch share their error). This estimate
+    leaves out what pixels cannot show -- patches are not independent of each
+    other either -- so two tuned terms correct it: `scale` multiplies it (fed
+    patches that do not represent the frame; below 1 for a sensor whose
+    points of one patch do not share their error), and `floor` adds a
+    variance that no number of pixels averages away (an error shared by the
+    whole frame: a sensor bias, a per-frame scale noise)."""
+    n = np.maximum(samples, 1.0)
     return scale * np.maximum(pixel_var, 1e-8) / n + floor
 
 
