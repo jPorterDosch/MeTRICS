@@ -29,6 +29,12 @@ Sparse depth: one TUBE_MASK patch mask per sequence (the same pixels in every
 frame, like a static sensor pattern, so no mask flicker leaks into the TAE),
 drawn from a seed fixed by (dataset, sequence, density) -- the identical
 pixel set for every mode, every checkpoint and every baseline arm.
+
+With bench.sensor the sparse depth is what that sensor recorded instead (the
+sets whose manifests carry one: hammer, kitti_sensor, void_*), and a density
+is the share of the frame, in the same patches, on which its map is kept:
+1.0 feeds the whole map. Every row also has `completion`: MAE and RMSE in
+millimetres, the numbers of the depth-completion literature.
 """
 
 from __future__ import annotations
@@ -55,6 +61,7 @@ from eval.vda_benchmark import (
     SPECS,
     BenchSpec,
     Sequence,
+    attach_sensor_depth,
     bench_root_ok,
     build_views,
     gt_stack,
@@ -63,7 +70,7 @@ from eval.vda_benchmark import (
     scaled_intrinsics,
 )
 from streamvggt.depth_cond.config import SparseSimMode
-from streamvggt.depth_cond.sparse import simulate_sparse_depth
+from streamvggt.depth_cond.sparse import _patch_mask, simulate_sparse_depth
 from streamvggt.utils.pose_enc import pose_encoding_to_extri_intri
 
 to_primitive = PROV.to_primitive
@@ -99,6 +106,11 @@ class BenchmarkCfg:
     densities: tuple[float, ...] = (0.01, 0.05, 0.40)
     """Sparse depth densities (fraction of patches visible) swept per sequence. 5%
     is the training density; 40% is SPOT's real sensor."""
+    sensor: str | None = None
+    """Feed the depth this sensor recorded (a key of the manifests' `sensors`,
+    as `points` on void_1500_test) in place of a draw from the GT. Every
+    dataset of `datasets` must have it. `densities` then thin the sensor's
+    map to that share of the frame; 1.0 is the whole map."""
     tae_datasets: tuple[str, ...] = (
         "sintel",
         "scannet",
@@ -267,6 +279,57 @@ def attach_sparse_depth(
     return float(masks.to(torch.float32).mean())
 
 
+def thin_sensor_depth(
+    views: list[dict],
+    density: float,
+    tag: str,
+    patch_size: int,
+    base_seed: int,
+    device: torch.device,
+) -> None:
+    """Keep the views' sparse depth -- a real sensor's map, from
+    attach_sensor_depth -- only inside one TUBE_MASK patch draw at `density`,
+    seeded as attach_sparse_depth seeds its own: the sensor's values on the
+    share of the frame the model was trained to be given. Unlike that draw,
+    the patches are not limited to pixels with ground truth, so the sensor
+    keeps what it measured where the GT has nothing."""
+    seed = _sparse_seed(base_seed, tag, density)
+    devices = [device] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        if devices:
+            torch.cuda.manual_seed_all(seed)
+        height, width = views[0]["sparse_depth_mask"].shape[-2:]
+        visible = _patch_mask(1, height, width, patch_size, 1.0 - density, device)
+    for v in views:
+        mask = v["sparse_depth_mask"] & visible
+        v["sparse_depth_mask"] = mask
+        v["sparse_depth"] = v["sparse_depth"] * mask
+
+
+def feed_depth(
+    cfg: BenchmarkCfg,
+    views: list[dict],
+    seq: Sequence,
+    spec: BenchSpec,
+    density: float,
+    tag: str,
+    device: torch.device,
+) -> float:
+    """Give the views their sparse depth for one density -- a draw from the
+    GT, or with bench.sensor that sensor's map, thinned below density 1 --
+    and return the share of the pixels that are fed."""
+    if cfg.sensor is None:
+        return attach_sparse_depth(
+            views, density, tag, cfg.patch_size, cfg.seed, device
+        )
+    attach_sensor_depth(views, seq, spec, cfg.sensor)
+    if density < 1.0:
+        thin_sensor_depth(views, density, tag, cfg.patch_size, cfg.seed, device)
+    masks = torch.stack([v["sparse_depth_mask"][0] for v in views])
+    return float(masks.to(torch.float32).mean())
+
+
 @dataclass
 class Prediction:
     depth: np.ndarray  # [S,h,w] metres, model resolution
@@ -346,10 +409,13 @@ def score_sequence(
     mode: str,
     density: float,
     realized: float,
+    sensor: str | None = None,
 ) -> tuple[dict, np.ndarray]:
     """One row: the three protocols for one (sequence, mode, density), plus
     the published-aligned depth, which score_tae_sequence takes so the
-    resize + per-video least squares run once per (sequence, density)."""
+    resize + per-video least squares run once per (sequence, density).
+    `sensor` is what fed the views (bench.sensor; None: a draw from the GT),
+    written into the row."""
     H, W = gt.shape[1:]
     box = views[0].get("gt_box")  # whole-frame input (build_views)
     pred_gt = (
@@ -373,24 +439,28 @@ def score_sequence(
         spec.max_depth,
         native_disparity=disparity,
     )
-    # an affine-invariant disparity has no metric scale: nothing to score
-    # fed pixels held out (as in sparse_aligned); `published` keeps them, for
-    # parity with VDA's scoring
-    metric = (
-        P.EMPTY
-        if disparity
-        else P.metric_metrics(pred_gt, gt, spec.max_depth, held_out=sparse_mask_gt)
-    )
+    # an affine-invariant disparity has no metric scale: nothing to score.
+    # Every GT-valid pixel, the fed ones too, as depth completion is scored
+    # (KITTI DC, NYUv2) and as `published` does; only sparse_aligned holds the
+    # fed pixels out, because it is fitted on them
+    metric = P.EMPTY if disparity else P.metric_metrics(pred_gt, gt, spec.max_depth)
     row = {
         "dataset": spec.name,
         "sequence": seq.name,
         "mode": mode,
         "density": density,
         "realized_density": realized,
+        "sensor": sensor,
         "frames": int(gt.shape[0]),
         "published": published.as_dict(),
         "sparse_aligned": sparse.as_dict(),
         "metric": metric.as_dict(),
+        # MAE and RMSE in mm, the depth-completion literature's numbers
+        "completion": (
+            P.completion_metrics(pred_gt[:0], gt[:0], spec.min_depth, spec.max_depth)
+            if disparity
+            else P.completion_metrics(pred_gt, gt, spec.min_depth, spec.max_depth)
+        ),
     }
     return row, aligned
 
@@ -699,6 +769,17 @@ def aggregate(rows: list[dict], tae_rows: list[dict]) -> dict[str, float]:
             out[f"{base}/{proto}_n_scored"] = float(
                 sum(1 for r in rs if np.isfinite(r[proto]["abs_rel"]))
             )
+        # the mean over FRAMES, not over sequences: the literature's numbers
+        # are over the images of a test split (absent in rows before 2026-12-24)
+        done = [r["completion"] for r in rs if r.get("completion", {}).get("frames")]
+        frames = sum(c["frames"] for c in done)
+        for m in ("mae_mm", "rmse_mm"):
+            out[f"{base}/completion_{m}"] = (
+                sum(c[m] * c["frames"] for c in done) / frames
+                if frames
+                else float("nan")
+            )
+        out[f"{base}/completion_frames"] = float(frames)
     tgroups: dict[tuple[str, str, str], list[dict]] = {}
     for r in tae_rows:
         tgroups.setdefault(
@@ -771,17 +852,20 @@ def run_benchmark(
     step: int,
     amp: bool = True,
     weights: str | None = None,
+    trained: dict | None = None,
 ) -> dict[str, float]:
     """Score every configured dataset and log/write the results. Sequences
     are sharded round-robin over ranks and the per-sequence rows gathered on
     the main process, so a multi-GPU run finishes proportionally faster.
     Sparse draws use cfg.seed / cfg.patch_size, never the run's training
     values; `amp` is the run's own --amp. `weights` names what is scored
-    (checkpoint file, or a description), written into the results."""
+    (checkpoint file, or a description), written into the results, with
+    `trained` (how far its training had got: LoadedRun.trained)."""
     # code and precision of THIS scoring
     provenance = {
         "commit": CODE_AT_IMPORT,
         "weights": weights,
+        "trained": trained,
         **PROV.device_info(),
         "manifests": PROV.manifest_hashes(
             cfg.root,
@@ -816,7 +900,7 @@ def run_benchmark(
         net.inference_window = cfg.window
     device = accelerator.device
     rank, world = accelerator.process_index, accelerator.num_processes
-    patch, seed = cfg.patch_size, cfg.seed
+    seed = cfg.seed
     cloud_dir = Path(output_dir) / "bench_clouds"
 
     rows: list[dict] = []
@@ -866,12 +950,18 @@ def run_benchmark(
                     accelerator.print(f"[bench] {tag}: missing GT camera(s); no TAE")
                 new_rows, new_tae = [], []
                 for density in cfg.densities:
-                    realized = attach_sparse_depth(
-                        views, density, tag, patch, seed, device
-                    )
+                    realized = feed_depth(cfg, views, seq, spec, density, tag, device)
                     pred = predict_on_gt(net, accelerator, views, gt.shape[1:], amp)
                     row, aligned = score_sequence(
-                        spec, seq, gt, views, pred, MODE_STREAM, density, realized
+                        spec,
+                        seq,
+                        gt,
+                        views,
+                        pred,
+                        MODE_STREAM,
+                        density,
+                        realized,
+                        cfg.sensor,
                     )
                     new_rows.append(row)
                     if main_tae:
@@ -893,13 +983,7 @@ def run_benchmark(
                             / f"{spec.name}_{seq.name}_{density_key(density)}_{MODE_STREAM}.npz"
                         )
                         # the viewer's stats on the pixels `metric` scores:
-                        # GT-valid, fed sparse pixels held out
-                        score = torch.stack(
-                            [
-                                v["valid_mask"][0] & ~v["sparse_depth_mask"][0].bool()
-                                for v in views
-                            ]
-                        )
+                        # every GT-valid one (save_cloud's default)
                         save_cloud(
                             path,
                             spec,
@@ -909,7 +993,6 @@ def run_benchmark(
                             density,
                             MODE_STREAM,
                             cfg.cloud_frames,
-                            score_mask=score.cpu().numpy(),
                         )
                         _render_cloud(path)
                         cloud_paths.append(path)
@@ -949,8 +1032,8 @@ def run_benchmark(
                     gt, views = _prepare_sequence(spec, seq, cfg.image_size, device)
                     new_tae = []
                     for density in cfg.densities:
-                        realized = attach_sparse_depth(
-                            views, density, tag, patch, seed, device
+                        realized = feed_depth(
+                            cfg, views, seq, spec, density, tag, device
                         )
                         pred = predict_on_gt(net, accelerator, views, gt.shape[1:], amp)
                         win, win_gt, win_pred = tae_window(spec, seq, gt, pred)

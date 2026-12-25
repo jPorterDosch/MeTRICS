@@ -51,17 +51,24 @@ from streamvggt.depth_cond import (
     MetricCfg,
     MetricStreamVGGT,
     ScaleReadout,
+    ScaleTarget,
     RayHeadCfg,
     ScaleTokenCfg,
     TrainCondCfg,
+    draw_mask_ratio,
     experiment_hash,
     experiment_id,
     experiment_manifest,
     seed_everything,
     simulate_sparse_depth,
 )
+from streamvggt.depth_cond.faults import fault_depth
 from streamvggt.depth_cond.rays import angular_error_deg, ray_direction_loss
-from streamvggt.depth_cond.scale_token import scale_readout_loss, withhold_depth
+from streamvggt.depth_cond.scale_token import (
+    scale_readout_loss,
+    scale_temporal_loss,
+    withhold_depth,
+)
 from streamvggt.models.streamvggt import StreamCarry
 from eval.boundary import boundary_f1, fed_pixel_metrics
 from eval.temporal_consistency.metrics import depth_evaluation, tae
@@ -816,11 +823,24 @@ def _set_data_epoch(data_loader: DataLoader, epoch: int) -> None:
         data_loader.batch_sampler.set_epoch(epoch)
 
 
-def _prepare_batch(batch: list[dict], mcfg: MetricCfg, teacher=None) -> None:
+def _prepare_batch(
+    batch: list[dict],
+    mcfg: MetricCfg,
+    teacher=None,
+    density_range: tuple[float, float] | None = None,
+) -> float | torch.Tensor:
     """Shared train/val batch preprocessing, in this order: rescale imgs to
     [0, 1], then attach the sparse-depth conditioning input (patch-masked
     samples of the GT depth), then the teacher depth for the edge term
-    (view["teacher_depth"], when a teacher is configured)."""
+    (view["teacher_depth"], when a teacher is configured).
+
+    Returns the mask ratio the sparse depth was drawn at: sim_mask_ratio, or
+    with density_range (train.depth_density_range, which only the training
+    loop passes) one ratio per clip [B]."""
+    mask_ratio: float | torch.Tensor = mcfg.depth_cond.sim_mask_ratio
+    if density_range is not None:
+        img = batch[0]["img"]
+        mask_ratio = draw_mask_ratio(img.shape[0], density_range, img.device)
     if isinstance(batch, list) and all(
         isinstance(v, dict) and "img" in v for v in batch
     ):
@@ -830,17 +850,20 @@ def _prepare_batch(batch: list[dict], mcfg: MetricCfg, teacher=None) -> None:
         batch,
         mode=mcfg.depth_cond.sim_mode,
         patch_size=mcfg.depth_cond.sim_patch_size,
-        mask_ratio=mcfg.depth_cond.sim_mask_ratio,
+        mask_ratio=mask_ratio,
         freq_map_path=mcfg.depth_cond.sim_freq_map_path,
     )
     if teacher is not None:
         teacher.annotate(batch)
+    return mask_ratio
 
 
-def sparse_depth_stats(batch: list[dict], mask_ratio: float) -> dict | None:
+def sparse_depth_stats(
+    batch: list[dict], mask_ratio: float | torch.Tensor
+) -> dict | None:
     """Achieved sparsity of the conditioning input for one batch.
 
-    ``mask_ratio`` is applied to the PATCH GRID, but a revealed pixel also has
+    ``mask_ratio`` (one number, or one per clip [B]) is applied to the PATCH GRID, but a revealed pixel also has
     to be GT-valid (simulate_sparse_depth intersects the two), so the pixels
     actually measured are the intersection and the achieved ratio is always
     >= the one requested. The excess is whatever share of the frame had no
@@ -873,9 +896,12 @@ def sparse_depth_stats(batch: list[dict], mask_ratio: float) -> dict | None:
     ratio = 1.0 - density
     # guard mask_ratio == 1.0 (nothing requested visible) so the ratio of
     # achieved to requested density stays finite
-    requested_density = max(1.0 - mask_ratio, 1e-9)
-    rel = density / requested_density
+    # per frame, in the order of ``density`` (views outermost)
+    requested = torch.as_tensor(mask_ratio, dtype=density.dtype, device=density.device)
+    requested_density = (1.0 - requested).clamp(min=1e-9).expand(per_frame[0].shape[0])
+    rel = density / requested_density.repeat(len(per_frame))
     return {
+        "sparse_ratio_requested": float(requested.mean()),
         "sparse_ratio": float(ratio.mean()),
         "sparse_ratio_max": float(ratio.max()),
         "sparse_density_rel": float(rel.mean()),
@@ -929,10 +955,22 @@ def train_loop(
         metric_logger.log_every(data_loader, args.print_freq, accelerator, header)
     ):
         with accelerator.accumulate(model):
-            _prepare_batch(batch, mcfg, teacher)
+            # training batches only: validation is fed at sim_mask_ratio
+            mask_ratio = _prepare_batch(
+                batch, mcfg, teacher, mcfg.train.depth_density_range
+            )
             # stats before the dropout: they describe the configured sparsity,
             # comparable with runs without it
-            sparse_stats = sparse_depth_stats(batch, mcfg.depth_cond.sim_mask_ratio)
+            sparse_stats = sparse_depth_stats(batch, mask_ratio)
+            # training batches only, as the dropout below: validation is fed
+            # the exact GT samples on every frame
+            fault_depth(
+                batch,
+                mcfg.train.depth_fault_p,
+                mcfg.train.depth_fault_kinds,
+                mcfg.train.depth_fault_placement,
+                mcfg.train.depth_fault_ranges,
+            )
             # training batches only: validation keeps every frame fed
             withhold_depth(
                 batch,
@@ -959,6 +997,7 @@ def train_loop(
             chunk = mcfg.train.bptt_chunk or S
             carry = StreamCarry() if mcfg.train.bptt_chunk is not None else None
             loss_value, loss_details = 0.0, {}
+            scale_before = None  # scale_temporal_loss's state across chunks
             for start in range(0, S, chunk):
                 views = batch[start : start + chunk]
                 share = len(views) / S
@@ -987,10 +1026,63 @@ def train_loop(
                     # the target at frame t reads frames 0..t (`start` is the
                     # chunk's first frame in the clip)
                     readout = scale_readout_loss(
-                        result["pred"], batch, st.target, first_frame=start
+                        result["pred"],
+                        batch,
+                        st.target,
+                        start,
+                        nll=st.sigma,
+                        centers=(
+                            unwrapped_model.model.scale_head.centers
+                            if st.bins
+                            else None
+                        ),
                     )
                     loss = loss + st.readout_weight * readout
                     details["scale_readout"] = readout.detach()
+                    if st.temporal_weight > 0:
+                        # `scale_before`: the readout and target of the last
+                        # frame of the previous bptt chunk (None in the first
+                        # chunk), so the two neighbouring frames that fall in
+                        # different chunks are compared too. Unrelated to
+                        # depth dropout: the target is from the dense GT, so
+                        # every frame has one whether or not depth was fed.
+                        temporal, scale_before = scale_temporal_loss(
+                            result["pred"], batch, st.target, start, scale_before
+                        )
+                        loss = loss + st.temporal_weight * temporal
+                        details["scale_temporal"] = temporal.detach()
+                    if st.target is ScaleTarget.ORACLE:
+                        # to watch for a collapse: the depth losses no longer
+                        # see the readout, so its error (scale_readout) and
+                        # where it and its target sit are the only signs
+                        s = torch.stack([p["scale_log"] for p in result["pred"]])
+                        t = torch.stack([p["scale_target"] for p in result["pred"]])
+                        details["scale_log_mean"] = s.detach().float().mean()
+                        ok = torch.isfinite(t)
+                        if ok.any():
+                            details["scale_target_mean"] = t[ok].mean()
+                            # the same in every arm (scale_readout is an L1, a
+                            # likelihood or a cross entropy, by arm)
+                            details["scale_abs_error"] = (
+                                (s.detach().float() - t)[ok].abs().mean()
+                            )
+                            if st.bins:
+                                # targets the histogram cannot say: two_hot
+                                # puts them on its end bin (an end of
+                                # scale_token.log_scale_range), whatever they are
+                                centers = unwrapped_model.model.scale_head.centers
+                                outside = (t[ok] < centers[0]) | (t[ok] > centers[-1])
+                                details["scale_target_outside"] = outside.float().mean()
+                    if st.sigma or st.bins:
+                        log_sigma = torch.stack(
+                            [p["scale_log_sigma"] for p in result["pred"]]
+                        )
+                        sigma = log_sigma.detach().exp()
+                        details["scale_sigma_mean"] = sigma.mean()
+                        # against the head's lower bound (scale_token
+                        # .log_sigma_range, 1e-4; for a histogram 0.41 of a bin):
+                        # a sigma resting on it is not a belief
+                        details["scale_sigma_min"] = sigma.min()
                 if mcfg.ray_head.enabled:
                     rays = ray_direction_loss(
                         result["pred"], result["views"], unwrapped_model.patch_size
@@ -1067,9 +1159,9 @@ def train_loop(
                     log_dict["train/sparse/starved_frac"] = _g(
                         sparse_stats["sparse_starved_frac"]
                     ).mean()
-                    log_dict["train/sparse/ratio_requested"] = (
-                        mcfg.depth_cond.sim_mask_ratio
-                    )
+                    log_dict["train/sparse/ratio_requested"] = _g(
+                        sparse_stats["sparse_ratio_requested"]
+                    ).mean()
                 accelerator.log(misc.aggregate_per_view_metrics(log_dict), step=step)
 
         # mid-epoch checkpoint-last saves (ported from finetune.py): without

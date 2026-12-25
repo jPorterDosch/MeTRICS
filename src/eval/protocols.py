@@ -19,9 +19,11 @@ Three protocols, kept apart because they answer different questions:
                   dense GT with the sparse-depth pixels held out. Causal, and
                   symmetric across arms: a model that consumes the sparse depth and
                   one that only sees it post hoc get the same pixels.
-  metric          No alignment at all: raw metric depth against GT, with the
-                  sparse-depth pixels held out like sparse_aligned (published
-                  keeps VDA's scoring, fed pixels included, for parity).
+  metric          No alignment at all: raw metric depth against GT on every
+                  GT-valid pixel, the fed ones included, as depth completion
+                  benchmarks score (and as published does). Until 2026-12-19
+                  it held the sparse-depth pixels out like sparse_aligned:
+                  rows scored before are not comparable with rows after.
 
 Plus two temporal metrics on the published-aligned depth:
   tae_vda         VDA's TAE (bidirectional reprojection with GT K/poses,
@@ -243,10 +245,9 @@ def metric_metrics(
     held_out: np.ndarray | None = None,
 ) -> FrameMetrics:
     """The `metric` protocol: no alignment, raw metric depth against GT.
-    `held_out` [S,H,W] bool: GT pixels excluded from the score -- the
-    benchmark passes the sparse-depth pixels, so a model that is fed them is
-    scored on completion, not on copying its input (the same pixels are held
-    out for every model, fed or not)."""
+    `held_out` [S,H,W] bool: GT pixels excluded from the score. The benchmark
+    passes none (every GT-valid pixel is scored, fed or not); it is for a
+    caller whose GT is the fed sensor itself."""
     _check_seq("pred_depth", pred_depth, gt)
     clipped = np.clip(_finite_or_floor(pred_depth), DEPTH_FLOOR, max_depth).astype(
         np.float32
@@ -256,6 +257,33 @@ def metric_metrics(
         _check_seq("held_out", held_out, gt)
         valid = valid & ~held_out
     return vda_frame_metrics(clipped, gt, valid)
+
+
+def completion_metrics(
+    pred_depth: np.ndarray, gt: np.ndarray, min_depth: float, max_depth: float
+) -> dict[str, float]:
+    """MAE and RMSE in millimetres, as the depth-completion literature
+    reports them (KITTI depth completion, VOID): no alignment; per frame over
+    the GT pixels with min_depth < gt < max_depth, the prediction clipped to
+    that range; then the mean over the frames that have such a pixel.
+    `frames` is their number, so sequences can be pooled by frame."""
+    _check_seq("pred_depth", pred_depth, gt)
+    pred = np.clip(_finite_or_floor(pred_depth), max(min_depth, DEPTH_FLOOR), max_depth)
+    valid = (gt > min_depth) & (gt < max_depth)
+    mae, rmse = [], []
+    for p, g, v in zip(pred, gt, valid, strict=True):
+        if not v.any():
+            continue
+        err = (p[v].astype(np.float64) - g[v]) * 1000.0
+        mae.append(np.abs(err).mean())
+        rmse.append(np.sqrt((err**2).mean()))
+    if not mae:
+        return {"mae_mm": float("nan"), "rmse_mm": float("nan"), "frames": 0.0}
+    return {
+        "mae_mm": float(np.mean(mae)),
+        "rmse_mm": float(np.mean(rmse)),
+        "frames": float(len(mae)),
+    }
 
 
 def affine_fit(pred: np.ndarray, target: np.ndarray) -> tuple[float, float]:

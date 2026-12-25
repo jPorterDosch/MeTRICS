@@ -14,6 +14,8 @@ This is training wiring, not dataset generation: it runs on already-loaded
 batches. Determinism is controlled by the global torch seed.
 """
 
+import math
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -81,20 +83,40 @@ def _freq_for(
     return _FREQ_RESAMPLED[key]
 
 
+def draw_mask_ratio(
+    B: int, density_range: tuple[float, float], device: torch.device
+) -> torch.Tensor:
+    """One mask ratio per clip [B], for a density (1 - ratio) that is
+    log-uniform over density_range: every decade of density is as likely as
+    any other, since real sensors differ by factors (0.05% of the pixels for
+    visual-inertial points, a few percent for one LiDAR scan, most of the
+    frame for a depth camera). Uses the global torch RNG."""
+    lo, hi = (math.log(d) for d in density_range)
+    density = torch.exp(lo + (hi - lo) * torch.rand(B, device=device))
+    return 1.0 - density
+
+
 def _patch_mask(
-    B: int, H: int, W: int, patch_size: int, mask_ratio: float, device: torch.device
+    B: int,
+    H: int,
+    W: int,
+    patch_size: int,
+    mask_ratio: float | torch.Tensor,
+    device: torch.device,
 ) -> torch.Tensor:
     """Random per-sample patch visibility mask [B,H,W] (True = visible).
-    Patches are patch_size x patch_size cells; ceil(num_patches*(1-ratio))
-    patches are kept visible per sample."""
+    Patches are patch_size x patch_size cells; round(num_patches*(1-ratio))
+    patches, at least one, are kept visible per sample. mask_ratio is one
+    number for the batch or one per sample [B]."""
     gh = (H + patch_size - 1) // patch_size
     gw = (W + patch_size - 1) // patch_size
     n_patches = gh * gw
-    n_visible = max(1, round(n_patches * (1.0 - mask_ratio)))
+    ratio = torch.as_tensor(mask_ratio, dtype=torch.float64, device=device)
+    n_visible = (n_patches * (1.0 - ratio)).round().clamp(min=1).long()
     scores = torch.rand(B, n_patches, device=device)
-    keep = scores.argsort(dim=1)[:, :n_visible]
-    grid = torch.zeros(B, n_patches, dtype=torch.bool, device=device)
-    grid.scatter_(1, keep, True)
+    # a patch is visible when its score is among the n_visible lowest
+    rank = scores.argsort(dim=1).argsort(dim=1)
+    grid = rank < n_visible.expand(B)[:, None]
     grid = grid.reshape(B, gh, gw)
     mask = grid.repeat_interleave(patch_size, dim=1).repeat_interleave(
         patch_size, dim=2
@@ -106,15 +128,22 @@ def simulate_sparse_depth(
     views: list[dict],
     mode: SparseSimMode,
     patch_size: int,
-    mask_ratio: float,
+    mask_ratio: float | torch.Tensor,
     freq_map_path: str = "",
 ) -> list[dict]:
     """For each view dict with a dense 'depthmap' [B,H,W] and no 'sparse_depth',
     add in place:
       view['sparse_depth']      [B,H,W]  (0 where masked or GT-invalid)
       view['sparse_depth_mask'] [B,H,W]  bool
-    Only pixels that are GT-valid AND patch-visible count as measurements."""
+    Only pixels that are GT-valid AND patch-visible count as measurements.
+    mask_ratio is one number, or one per clip [B] (draw_mask_ratio; the patch
+    modes only): every frame of a clip is then drawn at that clip's ratio."""
     mode = SparseSimMode(mode)
+    if isinstance(mask_ratio, torch.Tensor) and mode is SparseSimMode.PIXEL_FREQ:
+        raise ValueError(
+            "a mask ratio per clip is not defined for SparseSimMode.PIXEL_FREQ: "
+            "the density is the map's"
+        )
     tube_mask: torch.Tensor | None = None
     for view in views:
         if "sparse_depth" in view or "depthmap" not in view:

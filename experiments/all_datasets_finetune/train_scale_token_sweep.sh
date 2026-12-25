@@ -12,7 +12,7 @@
 #SBATCH --output=/nfs/home/jdosch1/brown-visual-computing/MeTRICS/logs/all_ds_scaletok_%A_%a.out
 #SBATCH --error=/nfs/home/jdosch1/brown-visual-computing/MeTRICS/logs/all_ds_scaletok_%A_%a.out
 # =============================================================================
-# Scale-token ablation on the five-dataset mixture, after the depth-dropout
+# Scale-token ablation on the six-dataset mixture, after the depth-dropout
 # drift run showed every depth-conditioned model losing its metric scale
 # within ~30 frames of a dropout: median |log s| at frame 191 of 0.35 (tube
 # run 50e636145fa9afbb) and 0.39 (conv-stem 960e8e2d2bc2b5cc), worse than the
@@ -39,9 +39,31 @@
 #    6   as arm 0, mixed dropout kinds
 #    7   as arm 2, mixed dropout kinds
 #    8   as arm 2, with the ray direction head (--ray-head.enabled)
+#    9   scale belief, matched baseline: as arm 2, the depth head's map
+#        normalised to mean log 0 (--scale-token.normalise), the readout
+#        trained towards the oracle (the scale that shape needs on the GT),
+#        the depth losses on the shape at the oracle's scale
+#   10   as arm 9, the token carrying only its readout to the next frame
+#        (--scale-token.carry READOUT): the scalar bottleneck
+#   11   as arm 10, the readout a Gaussian belief (--scale-token.sigma): a
+#        second output, its log sigma, carried with the mean; the readout
+#        loss is the belief's negative log likelihood of the oracle
+#   12-14  as arms 9-11, mixed dropout kinds. THE MAIN COMPARISON of the
+#        scale belief (2026-12-20), against arm 7 on the same long clips
+#        (CLIP=128): the question is about depth that comes and goes, which
+#        TAIL dropout on 16-frame clips never trains on. Arms 9-11 are their
+#        16-frame TAIL controls. As arms 6-7: not on 16-frame clips.
+#   15   as arm 10, the readout a histogram belief (--scale-token.bins
+#        $HIST_BINS, default 256: bins 3.2% of the scale wide over log scale
+#        -4 .. 4, the sharpest belief a sigma of 1.3%), its probabilities
+#        carried; the readout loss is the cross
+#        entropy against the oracle spread over its two nearest bin centres
+#   16   as arm 15, mixed dropout kinds: with arms 12-14 the main comparison
+#        (CLIP=128). Arm 15 is its 16-frame TAIL control.
 #
 # Arms 4-5 (readout-target ablation) change one flag each against arm 2 with
-# the MEDIAN_LOG target, run e17ca03902b0a284, which needs no rerun.
+# the MEDIAN_LOG target. Its run e17ca03902b0a284 is from before Virtual KITTI
+# 2 joined the mixture (below): rerun arm 2 with them.
 #
 # Arms 6-7 (2026-12-18) draw each cut clip's dropout shape from TAIL, LATE, GAP
 # and PERIODIC (train.depth_dropout_kinds) at equal weight
@@ -71,7 +93,7 @@
 # Little is lost: its runs are short (6,010 16-frame clips in 186 scenes,
 # about 32 start frames a scene). So CLIP > 32 implies HIGHRES=0; the 16-frame
 # controls of a long-clip arm set it
-# too, so that the two train on the same datasets. The other four
+# too, so that the two train on the same datasets. The other five
 # datasets keep their epoch sizes. Scenes with a clip of 128 frames at stride
 # 1 (2026-12-18, jobs 6802086-89, eval_jd/clip_length_2026-12-18): ScanNet
 # 1199, ARKitScenes low-res 4135, TartanAir 369, ScanNet++ 143 (228 at 16).
@@ -98,8 +120,35 @@
 # (and narrows the field of view by up to 1 + 2 x fraction), so an arm with
 # it needs its control with it: arms 2 and 8 at the same OFFCENTRE.
 #
+# FAULTS=<probability> (unset: 0) is --train.depth-fault-p for any arm: that
+# share of the training clips is fed sparse depth with sensor faults
+# (depth_cond/faults.py: holes and wrong depth on world-anchored surfaces, a
+# range limit, depth-edge errors, outliers, speckle), the ground truth
+# untouched. It changes what every arm is fed, so arms are compared at the
+# same FAULTS.
+#
+# Virtual KITTI 2 is in every training mixture, with TartanAir's share of an
+# epoch: driving scenes, the only ones in the mixture. A run from before it
+# (2026-12-23) was trained on other data: no arm is compared with one, every
+# arm of a comparison is rerun.
+#
+# DENSITY_RANGE="<lowest> <highest>" (unset: every clip at 5%) is
+# --train.depth-density-range for any arm: each training clip is fed sparse
+# depth on its own share of the patches, log-uniform between the two (as
+# "0.001 0.9": from one patch to most of the frame, the span from
+# visual-inertial points to a depth camera). Validation stays at 5%. It
+# changes what every arm is fed, so arms are compared at the same
+# DENSITY_RANGE.
+#
+# PLACEMENT=<WORLD|IMAGE|FRAME> (unset: WORLD) is --train.depth-fault-placement,
+# where the surface regions of FAULTS stay over a clip: on the scene, on the
+# image, or redrawn on every frame. IMAGE and FRAME are the controls of WORLD:
+# the same regions on any one frame, so three runs of one arm that differ in
+# PLACEMENT only say whether it matters what a hole is attached to.
+#
 #   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=0,2,6,7 ...
 #   ACCUM=8 HIGHRES=0 BENCH=0 REPO=<worktree> sbatch --array=0,2 ...   # their 16-frame controls
+#   CLIP=128 BENCH=0 REPO=<worktree> sbatch --array=12-14,16 ...   # the scale belief, against arm 7
 #
 # Every arm: the conv-stem encoder (PREFILL_CONV, the encoder sweep's best,
 # 960e8e2d2bc2b5cc, no edge loss), token injection, LoRA, tube-mask sparsity,
@@ -134,8 +183,9 @@
 # pass (2026-11-02, runs 5637ae59 / f085e1af / d8849db1 / d867c3ad) used
 # LOG_MEAN, the log of the mean depth, which far pixels dominate; the drift
 # metric is a MEDIAN log ratio. The default is now MEDIAN_LOG (the pooled
-# median log depth), and arms 1-3 are rerun with it (2026-11-09); arm 0 has
-# no readout and needs no rerun.
+# median log depth), and arms 1-3 were rerun with it (2026-11-09); arm 0 has
+# no readout, so the target did not touch it. (All four predate Virtual KITTI
+# 2 in the mixture, above.)
 #
 # Contrasts: 3 vs 0 = an extra (supervised) token, which also moves the
 # pretrained output from step 0 (it starts as a copy of register 0); 1 vs 3 =
@@ -197,10 +247,21 @@ HIGHRES=${HIGHRES:-$([ "$CLIP" -gt 32 ] && echo 0 || echo 1)}
 
 ARM_NAMES=(window_ctrl token_rec_aux token_rec_fact token_cache_aux
            token_rec_fact_frame_median token_rec_fact_p90
-           window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray)
+           window_ctrl_mixed token_rec_fact_mixed token_rec_fact_ray
+           token_rec_oracle scalar_rec_oracle gauss_rec_oracle
+           token_rec_oracle_mixed scalar_rec_oracle_mixed gauss_rec_oracle_mixed
+           hist_rec_oracle hist_rec_oracle_mixed)
 COMMON="--depth-cond.encoder PREFILL_CONV --train.window 8 --train-dataset.num-views 16 --train.depth-dropout-p 0.5 --train.depth-dropout-last-start 7"
 FACT="--scale-token.enabled --scale-token.recurrent --scale-token.readout FACTORISED"
 MIXED="--train.depth-dropout-kinds TAIL LATE GAP PERIODIC --train.depth-dropout-weights 1 1 1 1"
+# the scale-belief ladder: the depth head's map normalised to mean log 0, the
+# readout trained towards the scale that shape needs (the oracle), the depth
+# losses on the shape at that scale. READOUT_WEIGHT overrides the 0.1 default.
+# The readout's temporal loss is on (weight as the readout loss's): with the
+# oracle target the depth losses, the temporal one included, no longer see the
+# readout, so nothing else holds its change from frame to frame.
+ORACLE="$FACT --scale-token.normalise --scale-token.target ORACLE --scale-token.temporal-weight 0.1"
+HIST="--scale-token.carry READOUT --scale-token.bins ${HIST_BINS:-256}"
 ARM_FLAGS=(
     "$COMMON --scale-token.no-enabled"
     "$COMMON --scale-token.enabled --scale-token.recurrent --scale-token.readout AUX"
@@ -211,6 +272,14 @@ ARM_FLAGS=(
     "$COMMON $MIXED --scale-token.no-enabled"
     "$COMMON $MIXED $FACT"
     "$COMMON $FACT --ray-head.enabled"
+    "$COMMON $ORACLE"
+    "$COMMON $ORACLE --scale-token.carry READOUT"
+    "$COMMON $ORACLE --scale-token.carry READOUT --scale-token.sigma"
+    "$COMMON $MIXED $ORACLE"
+    "$COMMON $MIXED $ORACLE --scale-token.carry READOUT"
+    "$COMMON $MIXED $ORACLE --scale-token.carry READOUT --scale-token.sigma"
+    "$COMMON $ORACLE $HIST"
+    "$COMMON $MIXED $ORACLE $HIST"
 )
 
 REPO=${REPO:-/nfs/home/jdosch1/brown-visual-computing/MeTRICS}  # a worktree before merge
@@ -224,6 +293,7 @@ DATA=/lustre/isaac24/proj/UTK0516/metrics_data/processed
 # load, so reading ScanNet++ from $DATA silently trains on the old selection.
 REBUILT="${REBUILT:-/lustre/isaac24/proj/UTK0516/metrics_data/processed_jd}"
 ARKIT_OUT="${ARKIT_OUT:-$REBUILT}"
+VKITTI_ROOT="${VKITTI_ROOT:-/lustre/isaac24/proj/UTK0516/metrics_data/vkitti2/processed_vkitti}"
 # its own group: four arms, one ladder
 EXP_GROUP=metric_scale_token_sweep
 CKPT_DIR="${CKPT_DIR:-/lustre/isaac24/proj/UTK0516/metrics_data/checkpoints_jd}"
@@ -234,7 +304,7 @@ BENCH_ARGS=()
 [ "$BENCH" = 1 ] && BENCH_ARGS=(--bench.enabled --bench.root "$BENCH_ROOT")
 mkdir -p "$CKPT_DIR" "$REPO/logs"
 
-# overrides of the 16-frame, five-dataset recipe in the command below (the
+# overrides of the 16-frame, six-dataset recipe in the command below (the
 # last occurrence of a flag wins)
 LONG=()
 if [ "$CLIP" != 16 ]; then
@@ -242,20 +312,28 @@ if [ "$CLIP" != 16 ]; then
            --train.depth-dropout-last-start $((CLIP / 2 - 1)))
 fi
 [ -z "${OFFCENTRE:-}" ] || LONG+=(--train-dataset.aug-offcentre "$OFFCENTRE")
+[ -z "${FAULTS:-}" ] || LONG+=(--train.depth-fault-p "$FAULTS")
+[ -z "${PLACEMENT:-}" ] || LONG+=(--train.depth-fault-placement "$PLACEMENT")
+# two words on purpose: the lowest and the highest density
+# shellcheck disable=SC2086
+[ -z "${DENSITY_RANGE:-}" ] || LONG+=(--train.depth-density-range $DENSITY_RANGE)
 [ -z "${RAY_WEIGHT:-}" ] || LONG+=(--ray-head.weight "$RAY_WEIGHT")
+[ -z "${READOUT_WEIGHT:-}" ] || LONG+=(--scale-token.readout-weight "$READOUT_WEIGHT")
 # chunks only when there is more than one (a 17-frame clip would leave a
 # one-frame chunk, which finetune_depth refuses)
 [ "$CLIP" -le 16 ] || LONG+=(--train.bptt-chunk 16)
 EPOCH=($((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((1125 * 16 / CLIP)) $((750 * 16 / CLIP)))
 if [ "$HIGHRES" = 1 ]; then
-    LONG+=(--train-dataset.epoch-size "${EPOCH[@]}" $((375 * 16 / CLIP)))
+    LONG+=(--train-dataset.epoch-size "${EPOCH[@]}" $((375 * 16 / CLIP)) $((1125 * 16 / CLIP)))
 else
     LONG+=(--train-dataset.root "$REBUILT/processed_scannetpp" "$DATA/processed_tartanair"
                                 "$DATA/processed_scannet" "$ARKIT_OUT/processed_arkitscenes"
-           --train-dataset.dataset SCANNETPP TARTANAIR SCANNET ARKITSCENES_LOWRES
-           --train-dataset.stride-range 1 1 1 1 1 1 1 1
-           --train-dataset.epoch-size "${EPOCH[@]}"
-           --train-dataset.highres-root None None None "$ARKIT_OUT/processed_arkitscenes_highres")
+                                "$VKITTI_ROOT"
+           --train-dataset.dataset SCANNETPP TARTANAIR SCANNET ARKITSCENES_LOWRES VKITTI2
+           --train-dataset.stride-range 1 1 1 1 1 1 1 1 1 1
+           --train-dataset.epoch-size "${EPOCH[@]}" $((1125 * 16 / CLIP))
+           --train-dataset.highres-root None None None "$ARKIT_OUT/processed_arkitscenes_highres"
+                                        None)
 fi
 
 # environment identical to train_all_datasets.sh (see its comments)
@@ -317,12 +395,13 @@ for i in "${ARMS[@]}"; do
                              "$DATA/processed_scannet" \
                              "$ARKIT_OUT/processed_arkitscenes" \
                              "$ARKIT_OUT/processed_arkitscenes_highres" \
+                             "$VKITTI_ROOT" \
         --train-dataset.dataset SCANNETPP TARTANAIR SCANNET \
-                                ARKITSCENES_LOWRES ARKITSCENES_HIGHRES \
-        --train-dataset.stride-range 1 1 1 1 1 1 1 1 1 1 \
-        --train-dataset.epoch-size 1125 1125 1125 750 375 \
+                                ARKITSCENES_LOWRES ARKITSCENES_HIGHRES VKITTI2 \
+        --train-dataset.stride-range 1 1 1 1 1 1 1 1 1 1 1 1 \
+        --train-dataset.epoch-size 1125 1125 1125 750 375 1125 \
         --train-dataset.highres-root None None None \
-                                     "$ARKIT_OUT/processed_arkitscenes_highres" None \
+                                     "$ARKIT_OUT/processed_arkitscenes_highres" None None \
         --train-dataset.scannet-official-split train \
         --val-dataset.root "$DATA/processed_scannet" \
                            "$ARKIT_OUT/processed_arkitscenes" \

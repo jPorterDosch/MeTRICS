@@ -799,6 +799,11 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
             at_gt=depth,
         )
         row, _ = BE.score_sequence(spec, seq, gt, views, pred, "offline", 0.05, 0.05)
+        self.assertIsNone(row["sensor"])  # a draw from the GT
+        fed = BE.score_sequence(
+            spec, seq, gt, views, pred, "offline", 0.05, 0.05, "points"
+        )[0]
+        self.assertEqual(fed["sensor"], "points")
         self.assertLess(
             row["metric"]["abs_rel"], 1e-6
         )  # the GT-grid copy was used, not the upsampled coarse one
@@ -877,6 +882,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
                     seed=42,
                     overwrite=False,
                     max_sequences=0,
+                    sensor=None,
                 )
                 BB.benchmark(args)
             finally:
@@ -940,6 +946,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
                         seed=42,
                         overwrite=False,
                         max_sequences=1,
+                        sensor=None,
                     )
                 )
             finally:
@@ -979,6 +986,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
                     patch_size=14,
                     seed=42,
                     max_sequences=1,
+                    sensor=None,
                     overwrite=False,
                 )
                 with self.assertRaises(FileExistsError):
@@ -1012,6 +1020,7 @@ class OurProtocolsForBaselinesTest(unittest.TestCase):
             seed=42,
             overwrite=False,
             max_sequences=1,
+            sensor=None,
         )
         with self.assertRaises(R.GateError):
             BB.benchmark(args)
@@ -1189,8 +1198,8 @@ class BenchmarkSettingsTest(unittest.TestCase):
             BE.BenchmarkCfg(patch_size=0).validate()
 
 
-class MetricHoldsOutFedPixelsTest(unittest.TestCase):
-    def test_metric_holds_out_fed_pixels_published_does_not(self):
+class MetricScoresFedPixelsTest(unittest.TestCase):
+    def test_metric_scores_every_valid_pixel_as_published_does(self):
         import bench_eval as BE
 
         gt = _gt(S=1, H=24, W=32)
@@ -1219,14 +1228,16 @@ class MetricHoldsOutFedPixelsTest(unittest.TestCase):
             0.5,
             0.5,
         )
-        self.assertAlmostEqual(
-            row["metric"]["abs_rel"], 0.5, places=5
-        )  # copied half not rewarded
+        # the fed half (copied, no error) counts with the other (50% off):
+        # every GT-valid pixel is scored, as depth completion is
+        self.assertAlmostEqual(row["metric"]["abs_rel"], 0.25, places=5)
         unmasked = P.metric_metrics(pred_d, gt, 10.0)
-        self.assertLess(unmasked.abs_rel, 0.3)
-        self.assertGreater(
-            row["published"]["delta1"], 0.0
-        )  # published still scores every valid pixel
+        self.assertAlmostEqual(row["metric"]["abs_rel"], unmasked.abs_rel, places=6)
+        # holding the fed pixels out stays possible for a caller that needs it
+        fed_gt = np.broadcast_to(fed, gt.shape)
+        held = P.metric_metrics(pred_d, gt, 10.0, held_out=fed_gt)
+        self.assertAlmostEqual(held.abs_rel, 0.5, places=5)
+        self.assertGreater(row["published"]["delta1"], 0.0)
 
 
 def _write_dpt(path: Path, depth: np.ndarray) -> None:

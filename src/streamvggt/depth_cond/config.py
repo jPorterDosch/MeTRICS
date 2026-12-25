@@ -113,8 +113,16 @@ class LoRATarget(str, enum.Enum):
 
 
 class ScaleTarget(str, enum.Enum):
-    """What the readout is supervised towards (scale_token.running_log_scale),
-    a causal statistic of the GT depth over frames 0..t."""
+    """What the readout is supervised towards: a causal statistic of the GT
+    depth over frames 0..t (scale_token.running_log_scale), or ORACLE."""
+
+    # the scale the frame's own normalised shape needs: the mean over the
+    # GT-valid pixels of log(GT / shape), detached (scale_token.scale_by_oracle).
+    # Not a property of the scene but of the prediction, so readout == target
+    # means the output has the right scale. Needs scale_token.normalise.
+    # The depth losses then see the shape at this scale, not at the readout's:
+    # they train the shape alone, the readout loss the scale alone.
+    ORACLE = "oracle"
 
     # log of the mean valid depth: the 2026-11 sweep's target. Far pixels
     # dominate a mean, and the drift metric is a MEDIAN log ratio, so the two
@@ -141,6 +149,38 @@ class DepthDropout(str, enum.Enum):
     LATE = "late"  # nothing, then fed from a random frame on
     GAP = "gap"  # fed, nothing for at least half the clip, fed again
     PERIODIC = "periodic"  # one or two fed frames every few, from a random offset
+
+
+class DepthFault(str, enum.Enum):
+    """A sensor fault in the fed sparse depth of a training clip
+    (faults.fault_depth), named by what it is attached to."""
+
+    SURFACE_HOLE = "surface_hole"  # no depth on a world-anchored region
+    SURFACE_BIAS = "surface_bias"  # a world-anchored region's depth x a factor
+    RANGE = "range"  # no depth beyond a distance, the whole clip
+    BOUNDARY = "boundary"  # the depth across a depth edge, or between the two
+    OUTLIER = "outlier"  # a few fed pixels read a depth from elsewhere
+    SPECKLE = "speckle"  # per-pixel noise that grows with the depth
+
+
+class FaultPlacement(str, enum.Enum):
+    """Where the regions of the SURFACE faults stay over a clip. The regions
+    are drawn the same way under all three, so a single frame looks the
+    same; only what holds from one frame to the next differs."""
+
+    WORLD = "world"  # on the scene: it moves through the image with the camera
+    IMAGE = "image"  # on the image: the mask of one frame, on every frame
+    FRAME = "frame"  # nowhere: a new region on every frame
+
+
+class ScaleCarry(str, enum.Enum):
+    """What a recurrent scale token hands to the next frame."""
+
+    TOKEN = "token"  # its whole last-layer output, 2C numbers: a free state
+    # only its readout: a bottleneck, the state is the estimate. One log scale,
+    # or with scale_token.sigma two numbers, the mean and log sigma of a
+    # Gaussian belief over it
+    READOUT = "readout"
 
 
 class ScaleReadout(str, enum.Enum):
@@ -405,6 +445,88 @@ class EncoderCacheCfg:
             raise ValueError("encoder_cache.enabled=True requires encoder_cache.dir")
 
 
+def _pair(name: str, value) -> tuple[float, float]:
+    """`value` as (lowest, highest): a list after a round trip through a
+    checkpoint or a manifest."""
+    pair = tuple(value)
+    if len(pair) != 2 or not pair[0] <= pair[1]:
+        raise ValueError(f"{name} takes the lowest and the highest value, got {value}")
+    return pair
+
+
+@dataclass
+class FaultRangesCfg:
+    """What a faulty training clip draws the strengths of its faults from
+    (faults.fault_depth), uniformly, integers included. Only the OUTLIER
+    numbers come from a paper; the rest are chosen wide and have no
+    measurement behind them. Part of the hashed manifest: a run with other
+    ranges is another experiment."""
+
+    # odds that a faulty clip carries a given kind (at least one always)
+    kind_odds: float = 0.5
+    # surface regions per clip, and each one's radius as a share of the median
+    # depth of the frame its centre is drawn on
+    regions: tuple[int, int] = (1, 4)
+    radius: tuple[float, float] = (0.05, 0.4)
+    # log factor of a SURFACE_BIAS region: half to twice the depth
+    surface_bias: tuple[float, float] = (-0.7, 0.7)
+    # RANGE: the quantile of the clip's GT depth the sensor reaches
+    range_quantile: tuple[float, float] = (0.3, 0.9)
+    # BOUNDARY: pixels between a pixel and the one it reads, and the log
+    # depth ratio from which two neighbours count as two surfaces
+    boundary_shift: tuple[int, int] = (1, 8)
+    boundary_edge: float = 0.1
+    # OUTLIER: share of the fed pixels (0-5% and the 5th-95th percentile of
+    # the frame's depth are OMNI-DC's, arXiv 2411.19278 appendix F.2)
+    outlier_fraction: tuple[float, float] = (0.0, 0.05)
+    outlier_quantiles: tuple[float, float] = (0.05, 0.95)
+    # SPECKLE: sigma of the log depth at the frame's median depth. It grows
+    # in proportion to the depth, up to speckle_growth x that sigma: without
+    # the cap the far pixels of an outdoor frame are fed noise only
+    speckle: tuple[float, float] = (0.005, 0.05)
+    speckle_growth: float = 4.0
+
+    def validate(self) -> None:
+        for name in (
+            "regions",
+            "radius",
+            "surface_bias",
+            "range_quantile",
+            "boundary_shift",
+            "outlier_fraction",
+            "outlier_quantiles",
+            "speckle",
+        ):
+            setattr(
+                self,
+                name,
+                _pair(f"train.depth_fault_ranges.{name}", getattr(self, name)),
+            )
+        for name in ("regions", "boundary_shift"):
+            lo, hi = getattr(self, name)
+            if lo != int(lo) or hi != int(hi) or lo < 1:
+                raise ValueError(
+                    f"train.depth_fault_ranges.{name} takes two whole numbers from "
+                    f"1, got {(lo, hi)}"
+                )
+            setattr(self, name, (int(lo), int(hi)))
+        for name in ("range_quantile", "outlier_fraction", "outlier_quantiles"):
+            lo, hi = getattr(self, name)
+            if lo < 0.0 or hi > 1.0:
+                raise ValueError(
+                    f"train.depth_fault_ranges.{name} must lie in [0, 1], got {(lo, hi)}"
+                )
+        if not 0.0 <= self.kind_odds <= 1.0:
+            raise ValueError(
+                f"train.depth_fault_ranges.kind_odds must be in [0, 1], got {self.kind_odds}"
+            )
+        if self.radius[0] <= 0 or self.speckle[0] < 0 or self.speckle_growth <= 0:
+            raise ValueError(
+                "train.depth_fault_ranges: radius and speckle_growth must be "
+                "positive, speckle non-negative"
+            )
+
+
 @dataclass
 class TrainCondCfg:
     grad_checkpoint: bool = True
@@ -448,6 +570,28 @@ class TrainCondCfg:
     # Relative frequency of each entry of depth_dropout_kinds among the cut
     # clips (need not sum to 1); None: uniform.
     depth_dropout_weights: list[float] | None = None
+    # Probability that a training clip's fed sparse depth carries sensor
+    # faults (faults.fault_depth; training batches only, drawn before the
+    # dropout and independently of it), and the kinds such a clip draws a
+    # random non-empty subset of. The GT and the oracle scale are untouched.
+    # The SURFACE kinds need the datasets' world points (view['pts3d']).
+    depth_fault_p: float = 0.0
+    depth_fault_kinds: list[DepthFault] = field(
+        default_factory=lambda: list(DepthFault)
+    )
+    # Where the SURFACE regions stay over the clip. WORLD is the fault; IMAGE
+    # and FRAME are its controls, with the same regions on any one frame.
+    depth_fault_placement: FaultPlacement = FaultPlacement.WORLD
+    # What a faulty clip draws the strengths of its faults from.
+    depth_fault_ranges: FaultRangesCfg = field(default_factory=FaultRangesCfg)
+    # Lowest and highest share of the patches a training clip is fed sparse
+    # depth on. A clip draws one share for all its frames, log-uniform over
+    # the range (sparse.draw_mask_ratio), in place of the one share
+    # 1 - depth_cond.sim_mask_ratio that every clip gets when this is None.
+    # Training batches only: validation stays at sim_mask_ratio, so its
+    # numbers are comparable between runs. For the patch modes of
+    # depth_cond.sim_mode only (MetricCfg.validate).
+    depth_density_range: tuple[float, float] | None = None
     # Output heads to fully unfreeze during fine-tuning, in BOTH injection
     # arms (the arms stay comparable because this knob is part of the hashed
     # manifest). The pretrained heads must be free to move for the output to
@@ -465,6 +609,32 @@ class TrainCondCfg:
     def validate(self) -> None:
         self.train_heads = [HeadType(h) for h in self.train_heads]
         self.depth_dropout_kinds = [DepthDropout(k) for k in self.depth_dropout_kinds]
+        self.depth_fault_kinds = [DepthFault(k) for k in self.depth_fault_kinds]
+        self.depth_fault_placement = FaultPlacement(self.depth_fault_placement)
+        if isinstance(self.depth_fault_ranges, dict):
+            # a dict after a round trip through a checkpoint
+            self.depth_fault_ranges = FaultRangesCfg(**self.depth_fault_ranges)
+        self.depth_fault_ranges.validate()
+        if not 0.0 <= self.depth_fault_p <= 1.0:
+            raise ValueError(
+                f"train.depth_fault_p must be in [0, 1], got {self.depth_fault_p}"
+            )
+        if self.depth_fault_p > 0 and not self.depth_fault_kinds:
+            raise ValueError("train.depth_fault_kinds must name at least one kind")
+        if self.depth_density_range is not None:
+            # a list after a round trip through a checkpoint or manifest
+            self.depth_density_range = tuple(float(d) for d in self.depth_density_range)
+            if len(self.depth_density_range) != 2:
+                raise ValueError(
+                    "train.depth_density_range takes the lowest and the highest "
+                    f"density, got {self.depth_density_range}"
+                )
+            lo, hi = self.depth_density_range
+            if not 0.0 < lo <= hi <= 1.0:
+                raise ValueError(
+                    "train.depth_density_range must satisfy 0 < lowest <= highest "
+                    f"<= 1, got {self.depth_density_range}"
+                )
         if not self.depth_dropout_kinds:
             raise ValueError("train.depth_dropout_kinds must name at least one kind")
         w = self.depth_dropout_weights
@@ -518,17 +688,68 @@ class ScaleTokenCfg:
     # (scale_token.scale_readout_loss)
     readout_weight: float = 0.1
     target: ScaleTarget = ScaleTarget.MEDIAN_LOG
+    # weight of the readout's temporal loss: L1 between the change of the
+    # readout from frame t-1 to t and the change of its target
+    # (scale_token.scale_temporal_loss). 0: off, as every run before 2026-12-20
+    temporal_weight: float = 0.0
+    # a factorised readout multiplies the depth head's map divided by its
+    # geometric mean (mean log 0 over the frame) instead of the map as it is:
+    # the readout is then the output's scale by construction, not only as far
+    # as the readout loss pins it
+    normalise: bool = False
+    carry: ScaleCarry = ScaleCarry.TOKEN
+    # the readout is a Gaussian belief over the log scale: a second output,
+    # its log sigma, and the readout loss its negative log likelihood of the
+    # target (scale_token.scale_readout_loss) in place of the L1. The output
+    # still uses the mean. With carry=readout the state is (mean, log sigma).
+    sigma: bool = False
+    # K > 0: the readout is a histogram belief over the log scale instead, K
+    # fixed bins evenly spaced over log_scale_range. The readout loss is the cross entropy against the target spread
+    # over its two nearest bin centres (scale_token.scale_readout_loss); the
+    # output uses the histogram's mean. With carry=readout the state is the K
+    # probabilities. Not with `sigma`.
+    bins: int = 0
+    # the bin centres of a histogram span this range of log scale: a frame
+    # whose geometric-mean depth is 1.8 cm .. 55 m. Symmetric, so the uniform
+    # histogram of a new head has mean 0, as the other heads start. A target
+    # outside it is trained as the end bin (train log: scale_target_outside).
+    log_scale_range: tuple[float, float] = (-4.0, 4.0)
+    # log sigma of a Gaussian belief is kept in this range, softly: 1e-4 (a
+    # scale known to 0.01%, well under the 0.3% a fit to the fed depth
+    # reaches) .. 150
+    log_sigma_range: tuple[float, float] = (-9.2, 5.0)
 
     def validate(self) -> None:
+        self.log_scale_range = _pair(
+            "scale_token.log_scale_range", self.log_scale_range
+        )
+        self.log_sigma_range = _pair(
+            "scale_token.log_sigma_range", self.log_sigma_range
+        )
+        for name in ("log_scale_range", "log_sigma_range"):
+            lo, hi = getattr(self, name)
+            if not lo < hi:
+                raise ValueError(
+                    f"scale_token.{name} needs lowest < highest, got {(lo, hi)}"
+                )
+            setattr(self, name, (float(lo), float(hi)))
         self.readout = ScaleReadout(self.readout)
         self.target = ScaleTarget(self.target)
+        self.carry = ScaleCarry(self.carry)
         if not math.isfinite(self.readout_weight) or self.readout_weight < 0:
             raise ValueError(
                 "scale_token.readout_weight must be finite and non-negative, got "
                 f"{self.readout_weight}"
             )
+        if not math.isfinite(self.temporal_weight) or self.temporal_weight < 0:
+            raise ValueError(
+                "scale_token.temporal_weight must be finite and non-negative, got "
+                f"{self.temporal_weight}"
+            )
         if not self.enabled:
             return
+        if self.temporal_weight > 0 and self.readout is ScaleReadout.NONE:
+            raise ValueError("scale_token.temporal_weight > 0 needs a readout")
         if self.readout is ScaleReadout.AUX and self.readout_weight == 0:
             raise ValueError(
                 "scale_token.readout=aux with readout_weight 0 trains a readout "
@@ -537,6 +758,46 @@ class ScaleTokenCfg:
         if self.readout is ScaleReadout.NONE and self.readout_weight > 0:
             raise ValueError(
                 "scale_token.readout_weight > 0 needs a readout (aux or factorised)"
+            )
+        if self.sigma and (
+            self.readout is ScaleReadout.NONE or self.readout_weight == 0
+        ):
+            raise ValueError(
+                "scale_token.sigma needs a readout with a weighted loss: only "
+                "the likelihood trains a sigma"
+            )
+        if self.bins < 0 or self.bins == 1:
+            raise ValueError(
+                f"scale_token.bins must be 0 or at least 2, got {self.bins}"
+            )
+        if self.bins and self.sigma:
+            raise ValueError(
+                "scale_token.bins and scale_token.sigma are two beliefs: set one"
+            )
+        if self.bins and (
+            self.readout is ScaleReadout.NONE or self.readout_weight == 0
+        ):
+            raise ValueError(
+                "scale_token.bins needs a readout with a weighted loss: only "
+                "the cross entropy trains a histogram"
+            )
+        if self.normalise and self.readout is not ScaleReadout.FACTORISED:
+            raise ValueError("scale_token.normalise needs readout=factorised")
+        if self.target is ScaleTarget.ORACLE and not self.normalise:
+            raise ValueError(
+                "scale_token.target=oracle needs scale_token.normalise: without "
+                "it the depth head's map can carry the scale and the target is 0"
+            )
+        if self.target is ScaleTarget.ORACLE and self.readout_weight == 0:
+            raise ValueError(
+                "scale_token.target=oracle with readout_weight 0: the depth "
+                "losses do not reach the readout, nothing would train it"
+            )
+        if self.carry is ScaleCarry.READOUT and not (
+            self.recurrent and self.readout is not ScaleReadout.NONE
+        ):
+            raise ValueError(
+                "scale_token.carry=readout needs a recurrent token with a readout"
             )
 
 
@@ -579,6 +840,16 @@ class MetricCfg:
         self.train.validate()
         self.scale_token.validate()
         self.ray_head.validate()
+        if (
+            self.train.depth_density_range is not None
+            and self.depth_cond.sim_mode
+            not in (SparseSimMode.RANDOM, SparseSimMode.TUBE_MASK)
+        ):
+            raise ValueError(
+                "train.depth_density_range draws a share of the patches, so it "
+                "needs depth_cond.sim_mode random or tube_mask, got "
+                f"{self.depth_cond.sim_mode.value}"
+            )
         if (
             self.scale_token.enabled
             and self.scale_token.recurrent

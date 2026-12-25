@@ -17,7 +17,15 @@ from streamvggt.models.streamvggt import StreamCarry, StreamVGGT, StreamVGGTOutp
 
 from .cache import EncoderFeatureCache
 from .conditioner import DepthConditioner, dpt_fusion_sizes
-from .config import HeadType, InjectionType, MetricCfg, ScaleReadout
+from .config import (
+    HeadType,
+    InjectionType,
+    MetricCfg,
+    ScaleCarry,
+    ScaleReadout,
+    ScaleTarget,
+)
+from .scale_token import scale_by_oracle
 from .lora import apply_lora, param_stats
 
 
@@ -42,6 +50,12 @@ class MetricStreamVGGT(nn.Module):
             scale_recurrent=st.enabled and st.recurrent,
             scale_readout=st.enabled and st.readout is not ScaleReadout.NONE,
             scale_factorised=st.enabled and st.readout is ScaleReadout.FACTORISED,
+            scale_normalised=st.enabled and st.normalise,
+            scale_carry_readout=st.enabled and st.carry is ScaleCarry.READOUT,
+            scale_sigma=st.enabled and st.sigma,
+            scale_bins=st.bins if st.enabled else 0,
+            scale_range=st.log_scale_range,
+            scale_sigma_range=st.log_sigma_range,
             ray_head=cfg.ray_head.enabled,
         )
 
@@ -351,7 +365,24 @@ class MetricStreamVGGT(nn.Module):
     ) -> StreamVGGTOutput:
         """`carry`: these views are one chunk of a longer clip
         (train.bptt_chunk); see StreamVGGT.inference. The conditioner then runs
-        on the chunk alone."""
+        on the chunk alone.
+
+        scale_token.target=oracle, in TRAINING mode only: the "depth" returned
+        is the shape at the oracle's scale, not at the readout's
+        (scale_token.scale_by_oracle), for the depth losses. In eval mode it
+        is the model's output, exp(readout) x shape, as everywhere else."""
+        output = self._forward(views, query_points, carry)
+        st = self.cfg.scale_token
+        if self.training and st.enabled and st.target is ScaleTarget.ORACLE:
+            scale_by_oracle(output.ress, views)
+        return output
+
+    def _forward(
+        self,
+        views: list[dict],
+        query_points: torch.Tensor | None = None,
+        carry: StreamCarry | None = None,
+    ) -> StreamVGGTOutput:
         images = torch.stack([view["img"] for view in views], dim=0).permute(
             1, 0, 2, 3, 4
         )

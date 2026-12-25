@@ -83,7 +83,7 @@ the sliding window's own size. Before `+ema` when both are given.
 
 Sparse depth is the benchmark's own 5% TUBE_MASK draw for each clip (same
 seed and tag as its TAE scoring), so a clip gets the same fed pixels in every
-curve. Per frame, on the GT grid, over GT-valid pixels not fed to the model:
+curve. Per frame, on the GT grid, over every GT-valid pixel (fed or not):
 
   s_t      = median(GT / pred), the scale the frame is off by
   relative = |log(s_t / s_ref)|, s_ref the median of s_t over the clip's
@@ -105,6 +105,34 @@ them as scene_log / readout_log / token_norm. Every frame's metric AbsRel
 and delta1 on the scored pixels (the prediction as it is, no alignment) are
 in per_frame.csv too (abs_rel, delta1), drawn in <out>/accuracy.png.
 
+A curve that takes depth and loses it also gets its scale error against the
+frames since the last metric observation (<out>/retention.png, summary
+`abs_error_since_fed`: every clip and frame at the same gap pooled, the
+median with its 95% interval from resampling clips) and, when depth returns,
+the error just before and on the frames receiving the 1st, 2nd and 5th
+measurement since (`abs_error_on_return`).
+
+--density sets the share of pixels in every clip's sparse draw (default 0.05,
+the benchmark's) and --noise KIND:PARAMS corrupts the fed values
+(eval.depth_noise: frame, gauss, outlier, bias, burst, patch; repeatable),
+both for every curve of the run alike. The GT is untouched, and every
+GT-valid pixel is scored, fed or not: the same pixels at every density,
+schedule and noise. per_frame.csv records what each frame was really given
+(fed_share, fed_corrupted; summary `feed`).
+
+--dataset hammer takes the clips from HAMMER instead (128 frames each, built
+by datasets_preprocess/export_hammer_bench.py), and --sensor d435|l515|tof
+then feeds what that real sensor recorded, on every pixel it has a value
+for, in place of a draw from the GT: its holes, bias and outliers are the
+feed. That is 40-80% of the frame for HAMMER's sensors, against the 5% in
+14-pixel patches the models are trained on, so --density 0.05 with --sensor
+keeps the sensor's map only inside the patches of the usual draw: the
+sensor's errors at the trained density. A curve's schedule withholds whole
+frames of it as before, and the score is against the rendered GT as before.
+--dataset kitti_sensor --sensor velodyne is the same on the KITTI
+depth-completion validation drives: the raw LiDAR scan as the feed, already
+about 4% of the frame (export_kitti_sensor_bench.py).
+
 Summary and figures are computed from per_frame.csv's rows, so a finished
 run is redrawn without a GPU (after a change to a statistic or a plot):
 
@@ -123,6 +151,7 @@ import json
 import math
 import os
 import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -138,12 +167,17 @@ from bench_eval import (  # noqa: E402
     _prepare_sequence,
     _sparse_arrays,
     attach_sparse_depth,
+    thin_sensor_depth,
 )
 from eval import provenance as PROV  # noqa: E402
+from eval.depth_noise import corrupt, corrupted_share, parse_noise  # noqa: E402
 from eval.protocols import gt_valid_mask  # noqa: E402
+from eval.scale_belief import retention, return_errors  # noqa: E402
+from eval.scale_filters import occupied_patches  # noqa: E402
 from eval.streaming_window import stream_depth  # noqa: E402
 from eval.vda_benchmark import (  # noqa: E402
     SPECS,
+    attach_sensor_depth,
     gt_stack,
     load_manifest,
     model_to_gt,
@@ -153,6 +187,21 @@ from streamvggt.depth_cond.config import ScaleTarget  # noqa: E402
 from streamvggt.depth_cond.scale_token import running_log_scale  # noqa: E402
 
 DENSITY = 0.05
+
+
+@dataclass
+class Feed:
+    """What every clip's sparse depth is, before any curve withholds frames
+    of it (main sets it from --density / --noise; _clip reads it)."""
+
+    density: float = DENSITY  # share of pixels in the TUBE_MASK draw
+    noise: tuple[str, ...] = ()  # eval.depth_noise corruptions, in order
+    # the recorded depth of this sensor instead of a draw from the GT; the
+    # draw's patches then only choose where the sensor's map is kept
+    sensor: str | None = None
+
+
+FEED = Feed()
 DATASET = "scannet"
 DEFAULT_BASE = "/lustre/isaac24/proj/UTK0516/ckpt/checkpoints.pth"
 EXPERIMENTS = ("dropout", "step", "sine", "jitter", "splice", "cut")
@@ -355,6 +404,11 @@ OVGGT_PREFIX = "ovggt:"
 CACHE_ARM_SOURCES = ("infinite_vggt", "ovggt")
 
 
+# {run: its checkpoint file and how far its training had got} of every run
+# loaded (load_curve_model), for summary.json
+TRAINED: dict[str, dict] = {}
+
+
 def load_curve_model(
     curve: Curve, base_ckpt: str, device: torch.device, ovggt_budget: int | None = None
 ):
@@ -391,29 +445,34 @@ def load_curve_model(
 
         run_dir = curve.source[len(OVGGT_PREFIX) :]
         if ovggt_budget is None:  # OVGGT's own default
-            ovggt, metric, amp = ovggt_cache.load(run_dir, device)
+            ovggt, metric, amp, trained = ovggt_cache.load(run_dir, device)
         else:
-            ovggt, metric, amp = ovggt_cache.load(run_dir, device, ovggt_budget)
+            ovggt, metric, amp, trained = ovggt_cache.load(
+                run_dir, device, ovggt_budget
+            )
+        TRAINED[curve.source] = trained
         return (ovggt, metric), amp
     # the streaming loop calls the aggregator directly, never with a cache key
     run = load_run_model(curve.source, "last", device, encoder_cache=False)
+    TRAINED[curve.source] = {"checkpoint": str(run.ckpt_path), **run.trained}
     return run.model, bool(run.raw.get("amp", 1))
 
 
 def curve_depth(
-    curve: Curve, model, views: list[dict], window: int, amp, scale_out=None
+    curve: Curve, model, views: list[dict], window: int, amp, scale_out=None, probe=None
 ) -> np.ndarray:
     """[S, h, w] model-grid depth of one streamed curve: the sliding window
     (with its `+pin` frame never evicted), or OVGGT's cache for an `ovggt:`
     curve; plus the curve's EMA correction if it has one. `scale_out`:
-    eval.streaming_window.stream_depth's (the sliding window only)."""
+    and `probe`: eval.streaming_window.stream_depth's (the sliding window
+    only)."""
     if curve.is_ovggt:
         from eval import ovggt_cache
 
         pred = ovggt_cache.stream_depth(*model, views, amp)
     else:
         anchor = curve.anchor_frame(len(views))
-        pred = stream_depth(model, views, window, amp, scale_out, anchor)
+        pred = stream_depth(model, views, window, amp, scale_out, anchor, probe)
     return pred if curve.ema is None else ema_correct(pred, views, curve.ema)
 
 
@@ -422,6 +481,33 @@ def readout_target(model) -> ScaleTarget:
     running median for a model without one."""
     st = getattr(getattr(model, "cfg", None), "scale_token", None)
     return st.target if st is not None and st.enabled else ScaleTarget.MEDIAN_LOG
+
+
+def carries_belief(model) -> bool:
+    """Does the model carry a belief over ITS OUTPUT's log scale to the next
+    frame: a readout state with a spread (StreamVGGT.scale_belief_head), of a
+    normalised factorised readout? Only there is the readout the log scale of
+    the output (log_gm), so only there is its sigma in the units of z_log and
+    oracle_log that scale_filters_eval probes it in. The sigma of any other
+    readout is about its own training target: it is not probed (nor recorded:
+    run_dropout leaves its readout_log_sigma NaN)."""
+    inner = getattr(model, "model", model)
+    head = getattr(inner, "scale_belief_head", lambda: None)()
+    return head is not None and bool(getattr(inner, "scale_normalised", False))
+
+
+# sigma_probe.csv (run_dropout with --sigma-probe): stream_depth's probe rows
+PROBE_HEADER = [
+    "curve",
+    "clip",
+    "frame",
+    "delta",
+    "fed",
+    "readout_log",
+    "carried_log",
+    "carried_log_sigma",
+    "probed_log_sigma",
+]
 
 
 def hold_depth(depth: np.ndarray, mask: np.ndarray, drop: int | None):
@@ -507,6 +593,59 @@ def frame_scales(pred: np.ndarray, gt: np.ndarray, scored: np.ndarray) -> np.nda
         m = scored[i] & np.isfinite(pred[i]) & (pred[i] > 0)
         if m.any():
             out[i] = float(np.median(gt[i][m] / pred[i][m]))
+    return out
+
+
+MEASUREMENTS = ("log_gm", "z_log", "z_var", "z_n", "z_patches", "oracle_log")
+
+
+def scale_measurements(
+    pred: np.ndarray,
+    pred_gt: np.ndarray,
+    gt: np.ndarray,
+    scored: np.ndarray,
+    views: list[dict],
+) -> dict[str, np.ndarray]:
+    """Per frame, [S] each, the prediction P read as exp(m) x shape with a
+    shape of zero mean log depth (nothing about P changes):
+
+      log_gm      m = mean log P over the frame (model grid)
+      z_log       the scale the frame's fed pixels ask of that shape: mean
+                  log(sensor / shape) over them (NaN: none fed)
+      z_var, z_n  the variance of those per-pixel log ratios and their count
+      z_patches   the model patches with at least one of those pixels: the
+                  independent samples of z_log (scale_filters'
+                  measurement_variance)
+      oracle_log  s* = mean log(GT / shape) over the scored pixels: the best
+                  scale for this shape, what a filter's estimate is scored
+                  against (NaN: none scored). As shape = P / exp(m), this is
+                  mean log(GT / P) + m: the correction P still needs, on top
+                  of the scale m it already has
+
+    z_log and oracle_log are scales of the SHAPE, so both carry the + m; less
+    m, they are corrections of the prediction as it is (z_log - log_gm,
+    oracle_log - log_gm: what scale_filters_eval's residual mode filters).
+
+    `pred` on the model grid, `pred_gt` the same on the GT grid; `views` as
+    the curve was fed them (after its schedule and any --noise)."""
+    depth, mask = _sparse_arrays(views)
+    out = {name: np.full(len(gt), np.nan) for name in MEASUREMENTS}
+    for t in range(len(gt)):
+        ok = np.isfinite(pred[t]) & (pred[t] > 0)
+        if not ok.any():
+            continue
+        m = float(np.log(pred[t][ok]).mean())
+        out["log_gm"][t] = m
+        fed = mask[t] & (depth[t] > 0) & ok
+        out["z_n"][t] = fed.sum()
+        out["z_patches"][t] = occupied_patches(fed)
+        if fed.any():
+            ratio = np.log(depth[t][fed] / pred[t][fed])
+            out["z_log"][t] = ratio.mean() + m
+            out["z_var"][t] = ratio.var()
+        seen = scored[t] & np.isfinite(pred_gt[t]) & (pred_gt[t] > 0)
+        if seen.any():
+            out["oracle_log"][t] = np.log(gt[t][seen] / pred_gt[t][seen]).mean() + m
     return out
 
 
@@ -692,21 +831,39 @@ def _jsonable(x):
 
 def _clip(seq, spec, bench, device, tae: bool = True):
     """(gt, views with the benchmark's sparse draw, scored mask on the GT
-    grid, fed mask on the MODEL grid -- the exact pixels the model was given,
+    grid -- every GT-valid pixel, fed mask on the MODEL grid -- the exact pixels the model was given,
     box), built exactly as the benchmark scores the clip."""
     gt, views = _prepare_sequence(spec, seq, bench.image_size, device)
     # the benchmark's own draw for this clip (tag and seed as its scoring), so
     # every curve sees the same fed pixels
     tag = f"{spec.name}/tae/{seq.name}" if tae else f"{spec.name}/{seq.name}"
-    attach_sparse_depth(views, DENSITY, tag, bench.patch_size, bench.seed, device)
-    _, fed = _sparse_arrays(views)
+    if FEED.sensor is None:
+        attach_sparse_depth(
+            views, FEED.density, tag, bench.patch_size, bench.seed, device
+        )
+    else:
+        # what the sensor recorded for the clip: the same for every curve
+        attach_sensor_depth(views, seq, spec, FEED.sensor)
+        if FEED.density < 1.0:
+            thin_sensor_depth(
+                views, FEED.density, tag, bench.patch_size, bench.seed, device
+            )
+    depth, fed = _sparse_arrays(views)
+    if FEED.noise:
+        # the measurements only: the GT, and so the scored pixels, are as they
+        # were. Seeded by the clip, so every curve gets the same corruption
+        rng = np.random.default_rng([zlib.crc32(tag.encode()), bench.seed])
+        noisy = corrupt(depth, fed, FEED.noise, rng)
+        share = corrupted_share(depth, noisy, fed)
+        for view, d, c in zip(views, noisy, share, strict=True):
+            view["sparse_depth"] = torch.from_numpy(d)[None].to(view["sparse_depth"])
+            view["sparse_corrupted"] = float(c)  # run_dropout's fed_corrupted
     box = views[0].get("gt_box")  # whole-frame input, as bench_eval reads it
-    # every curve is scored on the same pixels: GT-valid and never in the draw
-    # (the fed ones would measure copying), on every frame; sparse_mask_to_gt
-    # is deliberately generous, so this holds out every GT pixel fed
-    scored = gt_valid_mask(gt, spec.max_depth) & ~model_to_gt(
-        fed, gt.shape[1:], box, mask=True
-    )
+    # every GT-valid pixel is scored, the fed ones too: the output is judged
+    # as a whole frame, on the same pixels whatever the density, the schedule
+    # or the noise of the feed (a fed pixel is scored against the GT, not
+    # against what was fed)
+    scored = gt_valid_mask(gt, spec.max_depth)
     return gt, views, scored, fed, box
 
 
@@ -729,6 +886,21 @@ HEADERS = {
         # metric accuracy on the scored pixels (frame_accuracy); absent before 2026-11-26
         "abs_rel",
         "delta1",
+        # what the frame was really given (run_dropout); absent before 2026-12-19
+        "fed_share",
+        "fed_corrupted",
+        # the prediction as a zero-mean-log shape and a scale, with the scale
+        # the fed pixels and the GT ask of that shape (scale_measurements):
+        # what scale_filters_eval.py filters after the fact
+        "log_gm",
+        "z_log",
+        "z_var",
+        "z_n",
+        # absent before 2026-12-24
+        "z_patches",
+        "oracle_log",
+        # log sigma of a Gaussian readout (stream_depth); absent before 2026-12-21
+        "readout_log_sigma",
     ],
     "response": ["curve", "perturbation", "clip", "frame", "u", "r", "q", "r_fed"],
     "splice": ["curve", "factor", "pair", "frame", "scale", "median_scaled_absrel"],
@@ -743,6 +915,38 @@ HEADERS = {
     ],
 }
 _TEXT = {"curve", "clip", "perturbation", "pair", "run"}
+
+
+def write_histograms(path: Path, beliefs: dict) -> None:
+    """readout_hist.npz: the histogram readouts of a dropout run. `beliefs`:
+    {curve label: {"centers": [K] bin centres, "clips": {clip name: [S, K]
+    bin probabilities}}}. Per curve j of `labels`: clips_j (names),
+    centers_j and probs_j [clips, S, K] float32."""
+    arrays = {"labels": np.array(list(beliefs))}
+    for j, entry in enumerate(beliefs.values()):
+        arrays[f"clips_{j}"] = np.array(list(entry["clips"]))
+        arrays[f"centers_{j}"] = np.asarray(entry["centers"], np.float64)
+        arrays[f"probs_{j}"] = np.stack(list(entry["clips"].values())).astype(
+            np.float32
+        )
+    np.savez_compressed(path, **arrays)
+
+
+def read_histograms(path: Path) -> dict:
+    """write_histograms' file back as its `beliefs`; {} without the file (a
+    run with no histogram readout, or from before 2026-12-21)."""
+    if not Path(path).exists():
+        return {}
+    out = {}
+    with np.load(path) as data:
+        for j, label in enumerate(data["labels"].tolist()):
+            names = data[f"clips_{j}"].tolist()
+            probs = data[f"probs_{j}"].astype(np.float64)
+            out[label] = {
+                "centers": data[f"centers_{j}"],
+                "clips": dict(zip(names, probs, strict=True)),
+            }
+    return out
 
 
 def header_for(experiment: str) -> list[str]:
@@ -803,17 +1007,30 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
     the readout's own training target on the full GT (scale_token.target of
     the curve's run, the running median log depth for a curve without a
     token; depth_cond.scale_token.running_log_scale), whatever depth the
-    curve was fed."""
-    rows = []
+    curve was fed. A curve trained towards ScaleTarget.ORACLE has its own
+    prediction's oracle there (scale_measurements' oracle_log, the scale its
+    shape needs on the scored pixels).
+
+    --sigma-probe DELTA ...: the sigma intervention on every curve that
+    carries a belief over its output's scale (carries_belief), on each frame its schedule
+    feeds after the first (stream_depth's `probe`), written to
+    <out>/sigma_probe.csv (PROBE_HEADER).
+
+    A histogram readout's bin probabilities on every frame go to
+    <out>/readout_hist.npz (write_histograms), under the condition its sigma
+    is recorded under: only a normalised readout."""
+    rows, probed, beliefs = [], [], {}
     for n, seq in enumerate(seqs):
         gt, views, scored, _, box = _clip(seq, spec, bench, device)
         scenes = {}  # readout target -> [S], on the views before any dropout
         for curve in curves:
             target = readout_target(models[curve.label][0])
-            if target not in scenes:
+            oracle = target is ScaleTarget.ORACLE
+            if not oracle and target not in scenes:
                 scenes[target] = running_log_scale(views, target)[0].cpu().numpy()
-            scene = scenes[target]
+            scene = np.full(len(gt), np.nan) if oracle else scenes[target]
             held = {}
+            measured = {name: np.full(len(gt), np.nan) for name in MEASUREMENTS}
             # shallow per-view copies: withhold_depth replaces tensors, never
             # writes into them, so the next curve still sees the full draw
             curve_views = [dict(v) for v in views]
@@ -829,15 +1046,57 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
             elif curve.is_cache_arm:  # RGB only: nothing to withhold
                 pred_gt = cache_arm_depth(model, seq, spec, gt.shape[1:])
             else:
+                fed = curve.fed_mask(len(gt))
                 if curve.takes_depth:
-                    withhold_frames(curve_views, curve.fed_mask(len(gt)))
-                pred = curve_depth(curve, model, curve_views, args.window, amp, held)
+                    withhold_frames(curve_views, fed)
+                probe = None
+                if args.sigma_probe and curve.takes_depth and carries_belief(model):
+                    blank = [dict(v) for v in curve_views]
+                    withhold_frames(blank, np.zeros(len(gt), bool))
+                    probe = {
+                        "frames": set(np.flatnonzero(fed)[1:].tolist()),
+                        "deltas": tuple(args.sigma_probe),
+                        "blank": blank,
+                    }
+                pred = curve_depth(
+                    curve, model, curve_views, args.window, amp, held, probe
+                )
+                if probe is not None:
+                    probed += [(curve.label, seq.name, *row) for row in probe["rows"]]
                 pred_gt = model_to_gt(pred, gt.shape[1:], box)
+                measured = scale_measurements(pred, pred_gt, gt, scored, curve_views)
+                if oracle:
+                    scene = measured["oracle_log"]
+            # what each frame was really given, after the schedule: the share
+            # of its pixels fed (a scheduled frame whose draw fell on GT holes
+            # has none) and the share of those a --noise changed
+            fed_share = np.full(len(gt), np.nan)
+            corrupted = np.full(len(gt), np.nan)
+            if curve.takes_depth:
+                fed_share = _sparse_arrays(curve_views)[1].mean((1, 2))
+                clip_share = np.array([v.get("sparse_corrupted", 0.0) for v in views])
+                corrupted = np.where(fed_share > 0, clip_share, np.nan)
             s = frame_scales(pred_gt, gt, scored)
             r, a = drift_rows(s, reference_frames(curve, len(gt), args.ref_frames))
             absrel, d1 = frame_accuracy(pred_gt, gt, scored)
             nan = np.full(len(s), np.nan)
             readout = held.get("readout_log", nan)
+            # only a normalised readout is the log scale of the output: the
+            # sigma of any other is about its own training target, not a
+            # belief scale_filters_eval can score against oracle_log
+            inner = getattr(model, "model", model)
+            log_sigma = nan
+            if getattr(inner, "scale_normalised", False):
+                log_sigma = held.get("readout_log_sigma", nan)
+                if held.get("readout_probs") is not None:
+                    entry = beliefs.setdefault(
+                        curve.label,
+                        {
+                            "centers": inner.scale_head.centers.cpu().numpy(),
+                            "clips": {},
+                        },
+                    )
+                    entry["clips"][seq.name] = held["readout_probs"]
             norm = held.get("token_norm", nan)
             rows += [
                 (
@@ -852,11 +1111,24 @@ def run_dropout(args, curves, models, seqs, spec, bench, device):
                     norm[i],
                     absrel[i],
                     d1[i],
+                    fed_share[i],
+                    corrupted[i],
+                    *(measured[name][i] for name in MEASUREMENTS),
+                    log_sigma[i],
                 )
                 for i in range(len(s))
             ]
         print(f"[dropout] clip {n + 1}/{len(seqs)} {seq.name}", flush=True)
         del views
+    if probed:
+        with open(args.out / "sigma_probe.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(PROBE_HEADER)
+            w.writerows(probed)
+    # none in this run: a file an earlier run left in <out> is not this one's
+    (args.out / "readout_hist.npz").unlink(missing_ok=True)
+    if beliefs:
+        write_histograms(args.out / "readout_hist.npz", beliefs)
     return rows
 
 
@@ -1023,6 +1295,52 @@ def _pearson(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.corrcoef(a[ok], b[ok])[0, 1])
 
 
+def plot_retention(args, curves, kept: dict, out: Path) -> None:
+    """retention.png: the metric scale error against the frames since the
+    last metric observation (0 = a fed frame), every clip and frame at the
+    same gap pooled (eval.scale_belief.retention). Dotted: the first gap at
+    which the cache holds no fed frame."""
+    fig, ax = plt.subplots(figsize=(9, 4.5), constrained_layout=True)
+    for k, c in enumerate(curves):
+        r = kept.get(c.label)
+        if r is None or len(r["gap"]) < 2:
+            continue
+        color = _COLORS[k % len(_COLORS)]
+        ax.plot(r["gap"], r["median"], color=color, linewidth=1.5, label=c.label)
+        ax.fill_between(r["gap"], r["ci_low"], r["ci_high"], color=color, alpha=0.15)
+    # frame t reads the `window` frames before it: the one `window` after the
+    # last fed frame still has it cached, the next is the first without
+    ax.axvline(args.window + 0.5, color="#9ca3af", linestyle=":", linewidth=1)
+    ax.set_xlabel("frames since the last metric observation")
+    ax.set_ylabel("|log s_t|  (metric scale error)")
+    ax.set_title(
+        f"Scale retention, ScanNet TAE clips, KV window {args.window} (median, "
+        "95% interval over clips; dotted: no fed frame left in the cache)",
+        fontsize=9,
+    )
+    _style(ax)
+    fig.savefig(out / "retention.png", dpi=150)
+    plt.close(fig)
+
+
+def feed_summary(fed_share: np.ndarray, corrupted: np.ndarray, fed: np.ndarray):
+    """What a curve's scheduled frames were really given, from [clips, S]
+    fed_share / fed_corrupted and the schedule: the mean share of pixels fed
+    (the realized density), the scheduled frames that got no pixel at all,
+    and how much of the fed depth a --noise changed -- with the share of
+    clips it left untouched, which a burst or a patch can. None for rows
+    streamed before the columns existed."""
+    if not np.isfinite(fed_share).any():
+        return None
+    given, changed = fed_share[:, fed], np.nan_to_num(corrupted[:, fed])
+    return {
+        "fed_share_mean": float(given.mean()),
+        "scheduled_frames_without_measurement": int((given == 0).sum()),
+        "corrupted_share_mean": float(changed.mean()),
+        "clips_untouched": float((changed.sum(1) == 0).mean()),
+    }
+
+
 def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
     series = group(header, rows, ("curve", "clip"))
     # rows streamed before the scale-token columns existed have none
@@ -1031,7 +1349,9 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
     )
 
     def stack(label, col):
-        return np.stack([v[col] for (lab, _), v in series.items() if lab == label])
+        return np.stack(
+            [_column(v, col) for (lab, _), v in series.items() if lab == label]
+        )
 
     rel = {c.label: stack(c.label, "rel_log_drift") for c in curves}
     absol = {c.label: stack(c.label, "abs_log_error") for c in curves}
@@ -1132,6 +1452,15 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
         )
         fig.savefig(out / "scale_drift_kept.png", dpi=150)
         plt.close(fig)
+    # by the frames since the last metric observation: the curves that take
+    # depth and lose it at some point
+    kept_scale = {
+        c.label: retention(absol[c.label], c.fed_mask(n_frames))
+        for c in curves
+        if c.takes_depth and c.withholds
+    }
+    if kept_scale:
+        plot_retention(args, curves, kept_scale, out)
     return {
         "ref_frames": args.ref_frames,
         "scale_token": token_stats,
@@ -1150,6 +1479,23 @@ def summarize_dropout(args, curves, header, rows, out: Path) -> dict:
                 "abs_error_by_feed": _fed_split(
                     absol[c.label],
                     c.fed_mask(n_frames) if c.takes_depth else np.ones(n_frames, bool),
+                ),
+                # |log s_t| per gap since the last metric observation, and
+                # just before / just after depth returns
+                **(
+                    {
+                        "abs_error_since_fed": kept_scale[c.label],
+                        "abs_error_on_return": return_errors(
+                            absol[c.label], c.fed_mask(n_frames)
+                        ),
+                        "feed": feed_summary(
+                            stack(c.label, "fed_share"),
+                            stack(c.label, "fed_corrupted"),
+                            c.fed_mask(n_frames),
+                        ),
+                    }
+                    if c.label in kept_scale
+                    else {}
                 ),
                 **(
                     {
@@ -1187,7 +1533,7 @@ def _inputs(args, S: int, clip_no: int, bench) -> dict[str, np.ndarray]:
 def run_response(args, curves, models, seqs, spec, bench, device):
     """step / sine / jitter: each perturbed run against the same model's
     unperturbed run on the same clip and draw. r is measured twice: on the
-    held-out pixels (r, the scored ones, GT grid) and on the fed pixels
+    held-out pixels (r: GT-valid and not fed, GT grid) and on the fed pixels
     themselves (r_fed, on the model grid: exactly the pixels given, no
     resampling blending in their neighbours). r_fed near u with r well below
     it is a model that copies the fed values where it is given them without
@@ -1195,6 +1541,10 @@ def run_response(args, curves, models, seqs, spec, bench, device):
     rows = []
     for n, seq in enumerate(seqs):
         gt, views, scored, fed, box = _clip(seq, spec, bench, device)
+        # this pass asks whether the pixels NOT given a value follow it:
+        # sparse_mask_to_gt is deliberately generous, so every GT pixel fed
+        # is left out
+        held = scored & ~model_to_gt(fed, gt.shape[1:], box, mask=True)
         S = len(views)
         inputs = _inputs(args, S, n, bench)
         for c in curves:
@@ -1206,7 +1556,7 @@ def run_response(args, curves, models, seqs, spec, bench, device):
                     c, model, scale_fed(views, np.exp(u)), args.window, amp
                 )
                 pred = model_to_gt(native, gt.shape[1:], box)
-                r, q = response(pred, pred_0, scored)
+                r, q = response(pred, pred_0, held)
                 r_fed, _ = response(native, native_0, fed)
                 rows += [
                     (c.label, key, seq.name, i, u[i], r[i], q[i], r_fed[i])
@@ -1913,7 +2263,12 @@ def main() -> None:
         default=None,
         help="a finished run's directory: redraw it into --out (CPU, no --curve)",
     )
-    ap.add_argument("--window", type=int, default=20, help="KV cache window (frames)")
+    ap.add_argument(
+        "--window",
+        type=int,
+        default=8,
+        help="KV cache window (frames); 8 is what the runs train with",
+    )
     ap.add_argument(
         "--ref-frames", type=int, default=20, help="dropout: reference frames for s_ref"
     )
@@ -1949,6 +2304,44 @@ def main() -> None:
         help="cache size in tokens of the `ovggt:<run>` curves (over all layers; "
         "default: OVGGT's own 200,000). Not the `ovggt` baseline arm's",
     )
+    ap.add_argument(
+        "--density",
+        type=float,
+        default=None,
+        help="share of pixels in every clip's sparse-depth draw (spatial "
+        f"sparsity; default {DENSITY} without --sensor). With --sensor: the "
+        "share of the frame, in the same patches, on which the sensor's map "
+        "is kept (default 1, the whole map)",
+    )
+    ap.add_argument(
+        "--dataset",
+        default=DATASET,
+        choices=sorted(name for name, spec in SPECS.items() if spec.tae_json),
+        help="benchmark set the clips are taken from",
+    )
+    ap.add_argument(
+        "--sensor",
+        default=None,
+        help="feed the depth this sensor recorded (hammer: d435, l515, tof; "
+        "kitti_sensor: velodyne) instead of a sparse draw from the GT",
+    )
+    ap.add_argument(
+        "--sigma-probe",
+        type=float,
+        nargs="*",
+        default=[],
+        metavar="DELTA",
+        help="dropout: the sigma intervention on the curves that carry a "
+        "Gaussian belief -- on each fed frame, rerun it with DELTA added to "
+        "the carried log sigma, with and without its depth (sigma_probe.csv)",
+    )
+    ap.add_argument(
+        "--noise",
+        action="append",
+        default=[],
+        help="corruption of the fed depth, KIND:PARAMS (eval.depth_noise); "
+        "repeat to apply several in order",
+    )
     args = ap.parse_args()
     if args.replot is not None:
         if args.curve:
@@ -1959,14 +2352,27 @@ def main() -> None:
         raise ValueError("--curve is required (or --replot)")
     curves = [parse_curve(c) for c in args.curve]
     args.step_factor = sorted(args.step_factor)
+    if args.density is None:
+        args.density = DENSITY if args.sensor is None else 1.0
+    if not 0.0 < args.density <= 1.0:
+        raise ValueError(f"--density must be in (0, 1], got {args.density}")
+    for text in args.noise:
+        parse_noise(text)  # refused here, not after the models load
+    FEED.density, FEED.noise, FEED.sensor = args.density, tuple(args.noise), args.sensor
 
     bench = BenchmarkCfg()
-    spec = SPECS[DATASET]
+    spec = SPECS[args.dataset]
     # dropout / step / sine / jitter: the 192-frame TAE clips; splice: the
     # 90-frame main clips, two to a stream
     seqs = load_manifest(
         bench.root, spec, tae=args.experiment not in ("splice", "cut"), tae_slice=False
     )
+    if args.sensor is not None and args.sensor not in seqs[0].frames[0].sensors:
+        # refused here, not after the models load
+        raise ValueError(
+            f"--sensor {args.sensor}: {args.dataset} has "
+            f"{sorted(seqs[0].frames[0].sensors) or 'no sensor depth'}"
+        )
     if args.max_clips:
         seqs = seqs[: args.max_clips]
     if args.experiment in ("splice", "cut") and len(seqs) < 2:
@@ -2006,15 +2412,16 @@ def main() -> None:
         w.writerows(rows)
     record = {
         "experiment": args.experiment,
-        "dataset": DATASET,
+        "dataset": args.dataset,
         "clips": len(seqs),
         "window": args.window,
-        "density": DENSITY,
+        "density": args.density,
         "settings": {
             k: v for k, v in vars(args).items() if k not in ("curve", "out", "replot")
         },
         "cut_frame": clip_len if args.experiment in ("splice", "cut") else None,
         "curve_specs": [vars(c) for c in curves],
+        "trained": TRAINED,
         "commit": PROV.code_fingerprint(),
         "code_files": PROV.loaded_code(),
         "job_id": os.environ.get("SLURM_JOB_ID", "none"),

@@ -48,8 +48,8 @@ def test_align_published_is_the_scored_fit() -> None:
     assert abs_rel < 1e-4
     raw, abs_rel = SV.align(2.0 * gt, "depth", gt, "metric", 20.0)
     assert np.allclose(raw, 2.0 * gt) and abs(abs_rel - 1.0) < 1e-6
-    # metric as score_sequence scores it: fed pixels held out, a non-finite
-    # pixel drawn at the floor (an error), not as a hole
+    # metric: a non-finite pixel is drawn at the floor (an error), not as a
+    # hole, and a held-out pixel is not scored
     pred = gt.copy()
     pred[0, 0, 0] = np.inf
     held = np.zeros_like(gt, dtype=bool)

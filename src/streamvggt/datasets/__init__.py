@@ -21,6 +21,7 @@ from .hypersim import HyperSim_Multi
 from .scannet import ScanNet_Multi
 from .scannetpp import ScanNetpp_Multi
 from .tartanair import TartanAir_Multi
+from .vkitti2 import VirtualKITTI2_Multi
 
 import torch
 
@@ -33,6 +34,7 @@ __all__ = [
     "ScanNet_Multi",
     "ScanNetpp_Multi",
     "TartanAir_Multi",
+    "VirtualKITTI2_Multi",
     "BatchedRandomSampler",
     "CatDataset",
     "DatasetConfig",

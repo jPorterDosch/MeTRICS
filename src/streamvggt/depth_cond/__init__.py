@@ -9,6 +9,8 @@ from .config import (
     MetricCfg,
     NormType,
     RayHeadCfg,
+    ScaleCarry,
+    ScaleTarget,
     ScaleReadout,
     ScaleTokenCfg,
     SparseSimMode,
@@ -19,7 +21,7 @@ from .config import (
     experiment_id,
     experiment_manifest,
 )
-from .sparse import simulate_sparse_depth
+from .sparse import draw_mask_ratio, simulate_sparse_depth
 
 # The model-side modules load on first use (PEP 562), not with the package:
 # the benchmark's scoring imports only config and sparse, and its results
@@ -56,6 +58,8 @@ __all__ = [
     "TrainCondCfg",
     "RayHeadCfg",
     "ScaleTokenCfg",
+    "ScaleCarry",
+    "ScaleTarget",
     "ScaleReadout",
     "MetricCfg",
     "EncoderType",
@@ -78,6 +82,7 @@ __all__ = [
     "param_stats",
     "EncoderFeatureCache",
     "MetricStreamVGGT",
+    "draw_mask_ratio",
     "simulate_sparse_depth",
     "seed_everything",
 ]

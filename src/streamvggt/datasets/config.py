@@ -36,6 +36,7 @@ from .hypersim import HyperSim_Multi
 from .scannet import ScanNet_Multi
 from .scannetpp import ScanNetpp_Multi
 from .tartanair import TartanAir_Multi
+from .vkitti2 import VirtualKITTI2_Multi
 from .utils.transforms import ColorJitter, ImgNorm, SeqColorJitter
 
 
@@ -223,6 +224,8 @@ class DatasetConfig:
                 dataset = TartanAir_Multi(**kwargs)
             case DatasetName.HYPERSIM:
                 dataset = HyperSim_Multi(**kwargs)
+            case DatasetName.VKITTI2:
+                dataset = VirtualKITTI2_Multi(**kwargs)
             case _:
                 raise ValueError(f"Unknown dataset: {self.dataset!r}")
 

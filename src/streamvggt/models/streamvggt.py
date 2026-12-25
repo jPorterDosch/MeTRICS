@@ -1,3 +1,4 @@
+import math
 import time
 
 import torch
@@ -34,18 +35,147 @@ class ScaleReadoutHead(nn.Module):
     """[..., 2C] last-layer scale token -> [...] log scale. The last layer is
     zero-init, so the readout starts at 0: a factorised output starts as the
     depth head's own (of the model WITH the token, which the extra token has
-    already moved slightly off the pretrained one)."""
+    already moved slightly off the pretrained one).
 
-    def __init__(self, dim_in: int, hidden: int = 256):
+    `sigma`: a second output, the log of the standard deviation of a Gaussian
+    belief over the log scale whose mean is the first (belief). It starts at
+    0 too: sigma = 1, a belief as wide as the scales of a room and a street
+    are apart. forward() stays the log scale alone.
+
+    `bins`: K > 0 makes the belief a histogram over the log scale instead: K
+    outputs, the logits of K fixed bins whose centres are evenly spaced over
+    `scale_range`. The belief is their softmax, the log scale its mean.
+    Zero-init gives the uniform histogram, whose mean is the middle of
+    `scale_range`: 0 for the default, as the other heads start. Unlike a Gaussian it can hold two scales at once
+    (a room and the street outside its window) or a skewed belief.
+
+    `sigma_range`: log sigma is kept in a range a loss cannot run away in.
+    The bounds are soft: a hard clamp has no gradient outside its range, so a
+    sigma driven past a bound would stay there. Both ranges are the run's
+    (ScaleTokenCfg.log_sigma_range / log_scale_range)."""
+
+    def __init__(
+        self,
+        dim_in: int,
+        hidden: int = 256,
+        sigma: bool = False,
+        bins: int = 0,
+        scale_range: tuple[float, float] = (-4.0, 4.0),
+        sigma_range: tuple[float, float] = (-9.2, 5.0),
+    ):
         super().__init__()
+        self.scale_range = tuple(scale_range)
+        self.sigma_range = tuple(sigma_range)
+        if sigma and bins:
+            raise ValueError("a readout is a Gaussian (sigma) or a histogram (bins), not both")
+        if bins == 1 or bins < 0:
+            raise ValueError(f"a histogram needs at least 2 bins, got {bins}")
+        self.bins = bins
+        self.outputs = bins or (2 if sigma else 1)
         self.net = nn.Sequential(
-            nn.LayerNorm(dim_in), nn.Linear(dim_in, hidden), nn.GELU(), nn.Linear(hidden, 1)
+            nn.LayerNorm(dim_in), nn.Linear(dim_in, hidden), nn.GELU(), nn.Linear(hidden, self.outputs)
         )
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
+        if bins:
+            # not in the state dict: fixed by `bins` and `scale_range`
+            self.register_buffer("centers", torch.linspace(*self.scale_range, bins), persistent=False)
+
+    @property
+    def bin_width(self) -> float:
+        lo, hi = self.scale_range
+        return (hi - lo) / (self.bins - 1)
+
+    def log_probs(self, token: torch.Tensor) -> torch.Tensor:
+        """[..., K] log of the histogram's bin probabilities (histogram head
+        only): what its loss reads (scale_token.scale_readout_loss)."""
+        # in fp32 whatever the caller's autocast: bf16 logits would move the
+        # mean of a sharp histogram by a visible share of a bin
+        with torch.autocast(token.device.type, enabled=False):
+            return F.log_softmax(self.net(token.float()), dim=-1)
+
+    def belief(self, token: torch.Tensor) -> torch.Tensor:
+        """[..., outputs], the state a carried readout hands to the next
+        frame: the log scale; with `sigma`, then log sigma; with `bins`, the K
+        bin probabilities instead."""
+        if self.bins:
+            return self.log_probs(token).exp()
+        out = self.net(token.float())
+        if self.outputs == 1:
+            return out
+        lo, hi = self.sigma_range
+        log_sigma = lo + F.softplus(out[..., 1:] - lo)
+        log_sigma = hi - F.softplus(hi - log_sigma)
+        return torch.cat([out[..., :1], log_sigma], dim=-1)
 
     def forward(self, token: torch.Tensor) -> torch.Tensor:
-        return self.net(token.float()).squeeze(-1)
+        if self.bins:
+            return self.mean(self.belief(token))
+        return self.net(token.float())[..., 0]
+
+    def mean(self, state: torch.Tensor) -> torch.Tensor:
+        """[...] the log scale a belief() `state` says: the point readout."""
+        if self.bins:
+            return (state * self.centers).sum(-1)
+        return state[..., 0]
+
+    def log_sigma(self, state: torch.Tensor) -> Optional[torch.Tensor]:
+        """[...] log of the standard deviation of a belief() `state`; None
+        for a head whose state is the log scale alone. The one place that
+        knows where the spread of the belief sits in the state: callers ask,
+        they do not index.
+
+        A histogram's is that of its density: a bin's mass is spread as a
+        triangle reaching the two neighbouring centres (what the two-hot loss
+        trains it as), variance bin_width^2 / 6, so all the mass in one bin
+        is a sigma of 0.41 bins, not 0."""
+        if self.bins:
+            mean = self.mean(state).unsqueeze(-1)
+            var = (state * (self.centers - mean).square()).sum(-1)
+            return 0.5 * torch.log(var + self.bin_width**2 / 6.0)
+        return state[..., 1] if self.outputs == 2 else None
+
+    def widen(self, state: torch.Tensor, delta: float) -> Optional[torch.Tensor]:
+        """A copy of a belief() `state` less or more sure of the same scale;
+        None for a head whose state has no spread to change. A Gaussian's log
+        sigma gets `delta` added (sigma times e^delta).
+
+        A histogram is BLURRED to widen it (delta > 0): every bin's mass is
+        spread over its neighbours by a bell of the variance that brings the
+        histogram's own (log_sigma) to sigma^2 e^(2 delta). Mass only moves
+        sideways, so the mean stays and the far bins stay as empty as they
+        were. (Raising the probabilities to a power below 1 instead lifts
+        every near-empty bin: a sharp histogram becomes a nearly flat one
+        with its mean at the middle of the range.) To narrow it (delta < 0)
+        the probabilities are raised to the power e^(-2 delta) > 1, which
+        cannot go under the one-bin floor of log_sigma. Neither is exact for
+        every shape: log_sigma of the result says what was reached."""
+        if self.bins and delta > 0:
+            width = self.bin_width
+            # the variance to add, [..., 1, 1]
+            add = (torch.exp(2.0 * self.log_sigma(state)) * math.expm1(2.0 * delta))[..., None, None]
+            index = torch.arange(self.bins, device=state.device)
+            apart = (index[:, None] - index[None, :]).abs().to(state.dtype)  # [K, K] bins
+            bell = torch.exp(-0.5 * (apart * width).square() / add)
+            # far under one bin the sampled bell is a spike that adds nothing:
+            # there, the three-bin kernel of exactly that variance. Only
+            # while it leaves half the mass in the bin (above that it puts
+            # more on the two neighbours than on the bin, and a sharp peak
+            # comes out as two); from there the bell is within 0.2%
+            side = (add / (2.0 * width**2)).clamp(max=0.25)
+            three = torch.where(apart == 0, 1.0 - 2.0 * side, torch.where(apart == 1, side, 0.0 * side))
+            kernel = torch.where(add < 0.5 * width**2, three, bell)  # [..., to, from]
+            # each bin's mass is kept (at an end of the range it stays inside)
+            kernel = kernel / kernel.sum(-2, keepdim=True)
+            return (kernel @ state[..., None])[..., 0]
+        if self.bins:
+            logp = torch.log(state.clamp_min(1e-30)) * math.exp(-2.0 * delta)
+            return F.softmax(logp, dim=-1)
+        if self.outputs != 2:
+            return None
+        out = state.clone()
+        out[..., 1] += delta
+        return out
 
 
 class RayDirectionHead(nn.Module):
@@ -77,17 +207,38 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
         scale_recurrent=False,
         scale_readout=False,
         scale_factorised=False,
+        scale_normalised=False,
+        scale_carry_readout=False,
+        scale_sigma=False,
+        scale_bins=0,
+        scale_range=(-4.0, 4.0),
+        scale_sigma_range=(-9.2, 5.0),
         ray_head=False,
     ):
         """scale_*: the optional scale token (depth_cond ScaleTokenCfg). Off:
         the pretrained architecture. scale_readout builds the log-scale MLP
-        on the token; scale_factorised multiplies the depth by exp(readout).
+        on the token; scale_factorised multiplies the depth by exp(readout);
+        scale_normalised first divides the depth head's map by its geometric
+        mean (normalise_shape), so the readout alone sets the scale;
+        scale_carry_readout carries the readout to the next frame in place of
+        the token (scale_state); scale_sigma gives the readout a second
+        output, the log sigma of a Gaussian belief (ScaleReadoutHead), which
+        a carried readout then includes; scale_bins = K > 0 makes the readout
+        a K-bin histogram over the log scale instead, a carried readout its K
+        probabilities; scale_range is the log scale its bins span,
+        scale_sigma_range the bounds of a Gaussian's log sigma.
         ray_head: the per-patch ray direction head (depth_cond RayHeadCfg)."""
         super().__init__()
         if scale_factorised and not scale_readout:
             raise ValueError("scale_factorised needs scale_readout")
         if scale_readout and not scale_token:
             raise ValueError("scale_readout needs scale_token")
+        if scale_normalised and not scale_factorised:
+            raise ValueError("scale_normalised needs scale_factorised")
+        if scale_carry_readout and not (scale_readout and scale_recurrent):
+            raise ValueError("scale_carry_readout needs scale_readout and scale_recurrent")
+        if (scale_sigma or scale_bins) and not scale_readout:
+            raise ValueError("scale_sigma / scale_bins need scale_readout")
 
         self.aggregator = Aggregator(
             img_size=img_size,
@@ -95,13 +246,25 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             embed_dim=embed_dim,
             scale_token=scale_token,
             scale_recurrent=scale_recurrent,
+            scale_carry_dim=(scale_bins or (2 if scale_sigma else 1)) if scale_carry_readout else None,
         )
         self.camera_head = CameraHead(dim_in=2 * embed_dim)
         self.point_head = DPTHead(dim_in=2 * embed_dim, output_dim=4, activation="inv_log", conf_activation="expp1")
         self.depth_head = DPTHead(dim_in=2 * embed_dim, output_dim=2, activation="exp", conf_activation="expp1")
         self.track_head = TrackHead(dim_in=2 * embed_dim, patch_size=patch_size)
-        self.scale_head = ScaleReadoutHead(2 * embed_dim) if scale_readout else None
+        self.scale_head = (
+            ScaleReadoutHead(
+                2 * embed_dim,
+                sigma=scale_sigma,
+                bins=scale_bins,
+                scale_range=scale_range,
+                sigma_range=scale_sigma_range,
+            )
+            if scale_readout else None
+        )
         self.scale_factorised = scale_factorised
+        self.scale_normalised = scale_normalised
+        self.scale_carry_readout = scale_carry_readout
         self.ray_head = RayDirectionHead(2 * embed_dim) if ray_head else None
 
     def ray_dirs(self, aggregated_tokens_list, patch_start_idx) -> Optional[torch.Tensor]:
@@ -120,18 +283,68 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
             return None
         return self.scale_head(aggregated_tokens_list[-1][:, :, self.aggregator.scale_token_idx])
 
+    def scale_log_sigma(self, aggregated_tokens_list) -> Optional[torch.Tensor]:
+        """[B, S] log sigma of the readout's belief over the log scale (a
+        Gaussian's own, the standard deviation of a histogram), or None for a
+        readout without one."""
+        if self.scale_head is None or self.scale_head.outputs == 1:
+            return None
+        token = aggregated_tokens_list[-1][:, :, self.aggregator.scale_token_idx]
+        return self.scale_head.log_sigma(self.scale_head.belief(token))
+
+    def scale_log_probs(self, aggregated_tokens_list) -> Optional[torch.Tensor]:
+        """[B, S, K] log bin probabilities of a histogram readout, or None
+        for any other."""
+        if self.scale_head is None or not self.scale_head.bins:
+            return None
+        token = aggregated_tokens_list[-1][:, :, self.aggregator.scale_token_idx]
+        return self.scale_head.log_probs(token)
+
     def scale_state(self, aggregated_tokens_list) -> Optional[torch.Tensor]:
-        """[B, 2C] the newest frame's last-layer scale token: the next frame's
-        `scale_prev` for a recurrent token, None otherwise."""
+        """The next frame's `scale_prev` for a recurrent token (None
+        otherwise): the newest frame's last-layer scale token, [B, 2C], or,
+        with scale_carry_readout, only what its readout says, [B, 1] (the log
+        scale), [B, 2] (with its log sigma) or [B, K] (a histogram) -- the bottleneck: nothing else
+        of the token reaches the next frame through this path (the cached
+        keys and values of the window still do)."""
         if self.aggregator.scale_carry is None:
             return None
-        return aggregated_tokens_list[-1][:, -1, self.aggregator.scale_token_idx]
+        token = aggregated_tokens_list[-1][:, -1, self.aggregator.scale_token_idx]
+        if getattr(self, "scale_carry_readout", False):
+            # in fp32 whatever the caller's autocast: the state is one or two
+            # numbers, and bf16 would round a log scale of 2..4 to steps of
+            # 1/64 (1.6% of the scale) -- not the value that multiplies the
+            # output
+            with torch.autocast(token.device.type, enabled=False):
+                return self.scale_head.belief(token.float())
+        return token
+
+    def scale_belief_head(self) -> Optional["ScaleReadoutHead"]:
+        """The readout head, if what it says is the state carried to the next
+        frame AND that state is a belief with a spread (scale_carry_readout
+        with a sigma); None otherwise. Its log_sigma(state) / widen(state,
+        delta) read and change the carried belief."""
+        head = getattr(self, "scale_head", None)
+        if head is None or not getattr(self, "scale_carry_readout", False):
+            return None
+        return head if head.outputs > 1 else None
+
+    def normalise_shape(self, depth: torch.Tensor) -> torch.Tensor:
+        """depth [B, S, H, W, 1] over its geometric mean per frame: a shape
+        whose mean log depth is 0, over every pixel (the head's exp output is
+        positive everywhere). Unchanged without scale_normalised (getattr: a
+        model assembled without __init__ has no such attribute)."""
+        if not getattr(self, "scale_normalised", False):
+            return depth
+        log = torch.log(depth.float().clamp_min(1e-8))
+        return torch.exp(log - log.mean(dim=(2, 3, 4), keepdim=True))
 
     def apply_scale(self, depth: torch.Tensor, scale_log: Optional[torch.Tensor]) -> torch.Tensor:
-        """depth [B, S, H, W, 1] times exp(readout) when factorised."""
+        """depth [B, S, H, W, 1] (normalised, normalise_shape) times
+        exp(readout) when factorised."""
         if not self.scale_factorised:
             return depth
-        return depth * torch.exp(scale_log)[:, :, None, None, None]
+        return self.normalise_shape(depth) * torch.exp(scale_log)[:, :, None, None, None]
 
 
 
@@ -182,6 +395,8 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
 
         with torch.cuda.amp.autocast(enabled=False):
             scale_log = self.scale_log(aggregated_tokens_list)  # [B, S] or None
+            scale_sigma = self.scale_log_sigma(aggregated_tokens_list)  # [B, S] or None
+            scale_probs = self.scale_log_probs(aggregated_tokens_list)  # [B, S, K] or None
             ray_dirs = self.ray_dirs(aggregated_tokens_list, patch_start_idx)
             if self.camera_head is not None:
                 pose_enc_list = self.camera_head(aggregated_tokens_list)
@@ -192,6 +407,7 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                     aggregated_tokens_list, images=images, patch_start_idx=patch_start_idx,
                     depth_residuals=depth_head_residuals["depth"],
                 )
+                predictions["depth_shape"] = self.normalise_shape(depth)
                 predictions["depth"] = self.apply_scale(depth, scale_log)
                 predictions["depth_conf"] = depth_conf
 
@@ -230,8 +446,13 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                         'vis': predictions['vis'][:, s],  # [B, N]
                         'track_conf': predictions['conf'][:, s]}
                     if 'track' in predictions else {}),
-                    **({'scale_log': scale_log[:, s]}  # [B]
+                    **({'scale_log': scale_log[:, s],  # [B]
+                        'depth_shape': predictions['depth_shape'][:, s]}  # [B, H, W, 1]
                     if scale_log is not None else {}),
+                    **({'scale_log_sigma': scale_sigma[:, s]}  # [B]
+                    if scale_sigma is not None else {}),
+                    **({'scale_log_probs': scale_probs[:, s]}  # [B, K]
+                    if scale_probs is not None else {}),
                     **({'ray_dirs': ray_dirs[:, s]}  # [B, P, 3]
                     if ray_dirs is not None else {}),
                 }
@@ -349,12 +570,15 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                     camera_pose = pose_enc[:, 0, :]
 
                 scale_log = self.scale_log(aggregated_tokens)
+                scale_sigma = self.scale_log_sigma(aggregated_tokens)
+                scale_probs = self.scale_log_probs(aggregated_tokens)
                 ray_dirs = self.ray_dirs(aggregated_tokens, patch_start_idx)
                 if self.depth_head is not None:
                     depth, depth_conf = self.depth_head(
                         aggregated_tokens, images=images, patch_start_idx=patch_start_idx,
                         depth_residuals=head_residuals["depth"],
                     )
+                    depth_shape = self.normalise_shape(depth)[:, 0]
                     depth = self.apply_scale(depth, scale_log)[:, 0]
                     depth_conf = depth_conf[:, 0]
 
@@ -389,8 +613,13 @@ class StreamVGGT(nn.Module, PyTorchModelHubMixin):
                     'vis': vis,  
                     'track_conf': track_conf}
                 if query_points is not None and not depth_only else {}),
-                **({'scale_log': scale_log[:, 0]}  # [B]
+                **({'scale_log': scale_log[:, 0],  # [B]
+                    'depth_shape': depth_shape}  # [B, H, W, 1]
                 if scale_log is not None else {}),
+                **({'scale_log_sigma': scale_sigma[:, 0]}  # [B]
+                if scale_sigma is not None else {}),
+                **({'scale_log_probs': scale_probs[:, 0]}  # [B, K]
+                if scale_probs is not None else {}),
                 **({'ray_dirs': ray_dirs[:, 0]}  # [B, P, 3]
                 if ray_dirs is not None else {}),
             })

@@ -717,6 +717,7 @@ def benchmark(args) -> None:
         seed=args.seed,
         patch_size=args.patch_size,
         max_sequences=args.max_sequences,
+        sensor=args.sensor,
         clouds_per_dataset=0,
         spot=False,
     ).validate()
@@ -776,9 +777,7 @@ def benchmark(args) -> None:
                 and BE.has_cameras(seq)
             )
             for density in cfg.densities:
-                realized = BE.attach_sparse_depth(
-                    views, density, tag, cfg.patch_size, cfg.seed, device
-                )
+                realized = BE.feed_depth(cfg, views, seq, spec, density, tag, device)
                 # a RGB-only arm's output does not depend on the draw: one inference
                 if pred is None or arm.info.prompted:
                     raw = _predict(frames, views, seq, spec, gt.shape[1:], "main")
@@ -786,7 +785,7 @@ def benchmark(args) -> None:
                         raw, seq, spec, frames.shape[1:3], gt.shape[1:], native_hw
                     )
                 row, aligned = BE.score_sequence(
-                    spec, seq, gt, views, pred, mode, density, realized
+                    spec, seq, gt, views, pred, mode, density, realized, cfg.sensor
                 )
                 if not arm.info.metric:
                     # depth up to scale: scored as depth, the path our own
@@ -817,12 +816,13 @@ def benchmark(args) -> None:
                 native_hw = tuple(views[0]["img"].shape[-2:])
                 pred = None
                 for density in cfg.densities:
-                    realized = BE.attach_sparse_depth(
+                    realized = BE.feed_depth(
+                        cfg,
                         views,
+                        seq,
+                        spec,
                         density,
                         f"{spec.name}/tae/{seq.name}",
-                        cfg.patch_size,
-                        cfg.seed,
                         device,
                     )
                     if pred is None or arm.info.prompted:
@@ -982,6 +982,12 @@ def main() -> None:
         help="sparse-depth seed: must equal --bench.seed of the run compared",
     )
     bench.add_argument("--max-sequences", type=int, default=0)
+    bench.add_argument(
+        "--sensor",
+        default=None,
+        help="feed the depth this sensor recorded instead of a draw from the GT: "
+        "must equal --bench.sensor of the run compared",
+    )
     bench.add_argument(
         "--overwrite",
         action="store_true",

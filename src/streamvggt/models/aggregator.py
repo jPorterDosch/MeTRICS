@@ -74,10 +74,13 @@ class Aggregator(nn.Module):
         init_values=0.01,
         scale_token=False,
         scale_recurrent=False,
+        scale_carry_dim=None,
     ):
         super().__init__()
         if scale_recurrent and not scale_token:
             raise ValueError("scale_recurrent needs scale_token")
+        if scale_carry_dim is not None and not scale_recurrent:
+            raise ValueError("scale_carry_dim needs scale_recurrent")
 
         self.__build_patch_embed__(patch_embed, img_size, patch_size, num_register_tokens, embed_dim=embed_dim)
 
@@ -156,9 +159,22 @@ class Aggregator(nn.Module):
                 # inference runs it for hundreds; normalising every step keeps
                 # a gain the short unroll never constrains from compounding.
                 # Zero-init projection: the recurrence starts as a no-op.
-                self.scale_carry = nn.Sequential(
-                    OrderedDict(norm=nn.LayerNorm(2 * embed_dim), proj=nn.Linear(2 * embed_dim, embed_dim))
-                )
+                if scale_carry_dim is None:
+                    self.scale_carry = nn.Sequential(
+                        OrderedDict(norm=nn.LayerNorm(2 * embed_dim), proj=nn.Linear(2 * embed_dim, embed_dim))
+                    )
+                else:
+                    # a bottleneck: the state carried is `scale_carry_dim`
+                    # numbers the readout gave (StreamVGGT.scale_state), not
+                    # the token. No LayerNorm (it would erase a scalar); the
+                    # numbers are log scales, of order 1
+                    self.scale_carry = nn.Sequential(
+                        OrderedDict(
+                            embed=nn.Linear(scale_carry_dim, 256),
+                            act=nn.GELU(),
+                            proj=nn.Linear(256, embed_dim),
+                        )
+                    )
                 nn.init.zeros_(self.scale_carry.proj.weight)
                 nn.init.zeros_(self.scale_carry.proj.bias)
                 # [first frame, later frames]: the carry's multiplier, picked
@@ -274,8 +290,9 @@ class Aggregator(nn.Module):
                 residually to the RGB patch tokens BEFORE any attention block
                 (i.e. before the causal K/V cache). [B, S, P_patch, C] or
                 [B*S, P_patch, C]. None -> unmodified behavior.
-            scale_prev: the previous frame's last-layer scale token
-                ([B, 2C], read off the output list at scale_token_idx), for a
+            scale_prev: the previous frame's scale state (StreamVGGT.scale_state:
+                its last-layer scale token, [B, 2C], or the readout's numbers,
+                [B, scale_carry_dim], for a bottleneck), for a
                 recurrent scale token on the KV-cache path; None on frame 0.
 
         Returns:
@@ -341,7 +358,15 @@ class Aggregator(nn.Module):
                     )
                 gate_full = slice_expand_and_flatten(self._carry_gate, B, S_true)
                 gate = gate_full.reshape(B, -1, 1, 1)[:, -1]  # [B, 1, 1]: 0 on frame 0
-                scale_token = scale_token + self.scale_carry(scale_prev).reshape(B, 1, C) * gate
+                if hasattr(self.scale_carry, "embed"):
+                    # a bottleneck's few numbers are read in fp32 (see
+                    # StreamVGGT.scale_state), then join the token's dtype
+                    with torch.autocast(scale_prev.device.type, enabled=False):
+                        carried = self.scale_carry(scale_prev.float())
+                    carried = carried.to(scale_token.dtype)
+                else:
+                    carried = self.scale_carry(scale_prev)
+                scale_token = scale_token + carried.reshape(B, 1, C) * gate
             special.append(scale_token)
         elif scale_prev is not None:
             raise ValueError("scale_prev given to an aggregator without a scale token")

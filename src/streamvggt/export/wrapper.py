@@ -307,6 +307,10 @@ class StreamingDepthExport(nn.Module):
         # StreamVGGT.inference / eval.streaming_window.stream_depth
         self.scale_head = inner.scale_head
         self.scale_factorised = inner.scale_factorised
+        # scale belief (ScaleTokenCfg.normalise / carry=readout): the shape
+        # normalised in-graph, and a state that is the readout, not the token
+        self.scale_normalised = getattr(inner, "scale_normalised", False)
+        self.scale_carry_readout = getattr(inner, "scale_carry_readout", False)
         self.has_scale_state = inner.aggregator.scale_carry is not None
         self.window = int(window)
         if self.window < 1:
@@ -416,8 +420,15 @@ class StreamingDepthExport(nn.Module):
         b = self.batch_size if batch_size is None else batch_size
         cache = empty_cache(self.n_tokens, self.num_heads, self.head_dim, batch_size=b)
         if self.has_scale_state:
-            dim = 2 * self.aggregator.scale_token.shape[-1]  # frame + global halves
-            cache.append(torch.zeros(b, dim))
+            # the token (frame + global halves), or the one number it reads out
+            dim = 2 * self.aggregator.scale_token.shape[-1]
+            # (its log scale, and its log sigma for a Gaussian belief), or the
+            # bin probabilities of a histogram belief
+            cache.append(
+                torch.zeros(
+                    b, self.scale_head.outputs if self.scale_carry_readout else dim
+                )
+            )
         return cache
 
     def carried_input_names(self) -> list[str]:
@@ -519,6 +530,11 @@ class StreamingDepthExport(nn.Module):
         idx = self.aggregator.scale_token_idx
         if self.scale_factorised:
             scale_log = self.scale_head(tokens[-1][:, :, idx])  # [B, 1]
+            if self.scale_normalised:
+                # StreamVGGT.normalise_shape: over the frame's geometric mean
+                # (a rotation does not change a mean over the frame)
+                log = torch.log(depth_pred.clamp_min(1e-8))
+                depth_pred = torch.exp(log - log.mean(dim=(2, 3, 4), keepdim=True))
             depth_pred = depth_pred * torch.exp(scale_log)[:, :, None, None, None]
         depth_pred = depth_pred[:, 0, :, :, 0]  # [B, H', W']
         conf = conf[:, 0]  # [B, H', W']
@@ -529,7 +545,12 @@ class StreamingDepthExport(nn.Module):
             # (negative Slice clamps), then keeps the most recent W frames.
             out_cache += [k[:, :, -self.window :], v[:, :, -self.window :]]
         if self.has_scale_state:
-            out_cache.append(tokens[-1][:, -1, idx])  # this frame's token, [B, 2C]
+            token = tokens[-1][:, -1, idx]  # this frame's token, [B, 2C]
+            # StreamVGGT.scale_state: the token, or only what its readout
+            # says, [B, 1] or [B, 2]
+            out_cache.append(
+                self.scale_head.belief(token) if self.scale_carry_readout else token
+            )
 
         # outputs deliberately stay in the rotated (network) orientation --
         # the consumer wants rotated depth maps, so no rotate_ccw here

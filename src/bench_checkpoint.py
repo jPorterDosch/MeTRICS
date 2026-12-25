@@ -57,7 +57,7 @@ def main(cfg: BenchCheckpointCfg) -> None:
     accelerator = Accelerator()
     # the benchmark draws its own TUBE_MASK sparse depth; load_run_model drops
     # the checkpoint's training-time simulation
-    model, raw, mcfg, ckpt_path = load_run_model(
+    model, raw, mcfg, ckpt_path, trained = load_run_model(
         cfg.weights,
         cfg.checkpoint,
         accelerator.device,
@@ -87,6 +87,7 @@ def main(cfg: BenchCheckpointCfg) -> None:
         step=0,
         amp=bool(raw.get("amp", 1)),
         weights="pretrained backbone (--base)" if cfg.base else str(ckpt_path),
+        trained=None if cfg.base else trained,
     )
     print(f"done -> {out_dir}/bench_results.json")
 

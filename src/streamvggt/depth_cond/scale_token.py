@@ -36,6 +36,45 @@ def _gt_depth(view: dict) -> tuple[torch.Tensor, torch.Tensor]:
     return depth, valid
 
 
+def oracle_log_scale(shape: torch.Tensor, view: dict) -> torch.Tensor:
+    """[B] the log scale a frame's `shape` ([B, H, W, 1] or [B, H, W]) needs:
+    the mean of log(GT / shape) over its GT-valid pixels, the s that leaves
+    exp(s) x shape with no mean log error. NaN for a frame with no valid GT.
+    No gradient: it is a target and a constant, never a way to move the shape."""
+    with torch.no_grad():
+        if shape.dim() == 4:
+            shape = shape[..., 0]
+        depth, valid = _gt_depth(view)
+        depth, valid = depth.to(shape.device), valid.to(shape.device)
+        ratio = torch.log(depth.float().clamp_min(1e-8)) - torch.log(
+            shape.float().clamp_min(1e-8)
+        )
+        count = valid.flatten(1).sum(1)
+        total = torch.where(valid, ratio, torch.zeros_like(ratio)).flatten(1).sum(1)
+        mean = total / count.clamp(min=1)
+        return torch.where(count > 0, mean, torch.full_like(mean, float("nan")))
+
+
+def scale_by_oracle(preds: list[dict], views: list[dict]) -> None:
+    """ScaleTarget.ORACLE, in training: every prediction's "depth" becomes its
+    shape at the oracle's scale, exp(sg(s*)) x shape, and "scale_target" its
+    s* ([B], NaN without valid GT; such a frame keeps the readout's scale,
+    detached, and has no pixel a depth loss could score). In place.
+
+    The depth losses that follow then train the shape alone -- a wrong
+    readout neither reaches them nor is reachable from them -- and the
+    readout loss (scale_readout_loss) the scale alone. The model's real
+    output, exp(readout) x shape, is what it returns in eval mode."""
+    for pred, view in zip(preds, views, strict=True):
+        shape = pred["depth_shape"]
+        target = oracle_log_scale(shape, view)
+        scale = torch.where(
+            torch.isfinite(target), target, pred["scale_log"].detach().float()
+        )
+        pred["scale_target"] = target
+        pred["depth"] = shape * torch.exp(scale)[:, None, None, None].to(shape.dtype)
+
+
 def running_log_scale(
     views: list[dict], target: ScaleTarget = ScaleTarget.MEDIAN_LOG
 ) -> torch.Tensor:
@@ -48,6 +87,11 @@ def running_log_scale(
     all valid pixels so far -- or, for FRAME_MEDIAN_LOG, of frame t alone --
     or the log of the mean depth."""
     target = ScaleTarget(target)
+    if target is ScaleTarget.ORACLE:
+        raise ValueError(
+            "the oracle target is a property of a prediction, not of the views "
+            "(oracle_log_scale)"
+        )
     if target in _QUANTILE:
         return _log_quantile(views, *_QUANTILE[target])
     total, count, out = 0.0, 0, []
@@ -94,28 +138,117 @@ def _log_quantile(views: list[dict], q: float, running: bool) -> torch.Tensor:
     return torch.stack(out, dim=1)
 
 
+_HALF_LOG_2PI = 0.5 * math.log(2 * math.pi)
+
+
+def _readout_and_target(
+    preds: list[dict], views: list[dict], target: ScaleTarget, first_frame: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """([B, len(preds)] readouts, their targets -- NaN where a frame has
+    none) of one chunk of a clip; see scale_readout_loss."""
+    s = torch.stack([p["scale_log"] for p in preds], dim=1)
+    last = first_frame + len(preds)
+    if ScaleTarget(target) is ScaleTarget.ORACLE:
+        # each frame's own (scale_by_oracle wrote it); no earlier frame enters
+        target = torch.stack([p["scale_target"] for p in preds], dim=1)
+    else:
+        target = running_log_scale(views[:last], target)[:, first_frame:]
+    return s, target.to(device=s.device, dtype=s.dtype)
+
+
+def two_hot(target: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
+    """[N] targets -> [N, K] weights over the evenly spaced bin `centers`:
+    each target's mass on its two nearest centres, split linearly, so the
+    weighted mean of the centres is the target itself (a target outside the
+    centres goes to the nearest end)."""
+    K = centers.numel()
+    width = (centers[-1] - centers[0]) / (K - 1)
+    pos = ((target - centers[0]) / width).clamp(0, K - 1)
+    low = pos.floor().clamp(max=K - 2).long()
+    high_w = pos - low
+    out = torch.zeros(target.numel(), K, dtype=target.dtype, device=target.device)
+    out.scatter_(1, low[:, None], (1 - high_w)[:, None])
+    out.scatter_add_(1, low[:, None] + 1, high_w[:, None])
+    return out
+
+
 def scale_readout_loss(
     preds: list[dict],
     views: list[dict],
     target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
     first_frame: int = 0,
+    nll: bool = False,
+    centers: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mean |readout_t - running_log_scale_t| over the frames and clips with a
-    target (zero loss if none has one).
+    """Mean |readout_t - target_t| over the frames and clips with a target
+    (zero loss if none has one). `nll` (ScaleTokenCfg.sigma): the mean
+    negative log likelihood of the target under the readout's Gaussian belief
+    N(scale_log, exp(scale_log_sigma)^2) instead -- a proper score, least
+    when the belief is the distribution of the target given what the model
+    saw; it can be negative.
+
+    `centers` (ScaleTokenCfg.bins; the head's [K] bin centres): the readout
+    is a histogram, and the loss the cross entropy between the target's
+    two_hot weights and the histogram (preds' scale_log_probs). It is least
+    when the histogram is the distribution of the target given what the model
+    saw, each target spread over its two nearest centres -- and that
+    histogram's mean is the mean of the target exactly, so the point readout
+    is not rounded to a bin. At least 0; 0.69 for a target halfway between
+    two centres that the histogram has exactly.
 
     `views` is always the whole clip, from its frame 0. `preds` may cover only
     part of it (one chunk, train.bptt_chunk): the frames first_frame,
     first_frame + 1, ... The whole clip is needed either way, because frame
     t's target is a statistic of the GT depth of frames 0..t, so a chunk's
     targets depend on the frames before the chunk."""
-    s = torch.stack([p["scale_log"] for p in preds], dim=1)  # [B, len(preds)]
-    last = first_frame + len(preds)
-    target = running_log_scale(views[:last], target)[:, first_frame:]
-    target = target.to(device=s.device, dtype=s.dtype)
+    s, target = _readout_and_target(preds, views, target, first_frame)
     keep = torch.isfinite(target)
+    if centers is not None:
+        logp = torch.stack([p["scale_log_probs"] for p in preds], dim=1)
+        if not keep.any():
+            return logp.sum() * 0.0
+        weights = two_hot(target[keep].float(), centers.to(logp))
+        return -(weights * logp[keep]).sum(-1).mean()
+    if not nll:
+        if not keep.any():
+            return s.sum() * 0.0
+        return (s[keep] - target[keep]).abs().mean()
+    log_sigma = torch.stack([p["scale_log_sigma"] for p in preds], dim=1)
     if not keep.any():
-        return s.sum() * 0.0
-    return (s[keep] - target[keep]).abs().mean()
+        return (s.sum() + log_sigma.sum()) * 0.0
+    z = (target[keep] - s[keep]) * torch.exp(-log_sigma[keep])
+    return (0.5 * z.square() + log_sigma[keep] + _HALF_LOG_2PI).mean()
+
+
+def scale_temporal_loss(
+    preds: list[dict],
+    views: list[dict],
+    target: ScaleTarget = ScaleTarget.MEDIAN_LOG,
+    first_frame: int = 0,
+    before: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """(loss, state for the next chunk). The loss is the mean over
+    consecutive frames of |(s_t - s_{t-1}) - (target_t - target_{t-1})|: the
+    readout must CHANGE from one frame to the next as its target does. The
+    per-frame loss (scale_readout_loss) leaves a readout free to flicker
+    around a steady target; with the oracle target no depth loss sees the
+    readout either, so nothing else holds its frame-to-frame change.
+
+    preds / views / first_frame as scale_readout_loss. `before`: what the
+    previous chunk of the same clip returned, for the pair that straddles the
+    two chunks (its readout is detached: the gradient of that pair goes to
+    this chunk's frame only). A pair counts when both its frames have a
+    target; zero loss if none does."""
+    s, target = _readout_and_target(preds, views, target, first_frame)
+    state = (s[:, -1].detach(), target[:, -1])
+    if before is not None:
+        s = torch.cat([before[0][:, None].to(s), s], dim=1)
+        target = torch.cat([before[1][:, None].to(target), target], dim=1)
+    diff = (s[:, 1:] - s[:, :-1]) - (target[:, 1:] - target[:, :-1])
+    keep = torch.isfinite(diff)
+    if not keep.any():
+        return s.sum() * 0.0, state
+    return diff[keep].abs().mean(), state
 
 
 def withhold_depth_tail(

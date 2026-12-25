@@ -43,7 +43,8 @@ from streamvggt.export.lora_merge import merge_lora
 
 def load(run_dir: str, device: torch.device, total_budget: int | None = 200_000):
     """(OVGGT carrying the run's weights, the run's MetricStreamVGGT reduced
-    to its conditioner, amp). total_budget: OVGGT's cache size in tokens, its
+    to its conditioner, amp, the checkpoint file and how far its training had
+    got: LoadedRun.trained). total_budget: OVGGT's cache size in tokens, its
     model default 200,000 (split across the 24 global layers by its own
     rule); None disables eviction (a parity check against the full cache)."""
     run = load_run_model(run_dir, "last", device, encoder_cache=False)
@@ -59,7 +60,8 @@ def load(run_dir: str, device: torch.device, total_budget: int | None = 200_000)
     ovggt = ovggt.to(device).eval()
     metric = run.model
     metric.model = None  # the backbone now lives in `ovggt`; keep only the conditioner
-    return ovggt, metric, bool(run.raw.get("amp", 1))
+    trained = {"checkpoint": str(run.ckpt_path), **run.trained}
+    return ovggt, metric, bool(run.raw.get("amp", 1)), trained
 
 
 @torch.no_grad()
