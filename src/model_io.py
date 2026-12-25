@@ -93,11 +93,7 @@ def load_run_model(
     ckpt_path = resolve_checkpoint(weights, which)
     # mmap: the state dict is ~5 GB fp32 and build_model makes a second copy
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False, mmap=True)
-    raw = load_saved_args(ckpt)
-    raw["depth_cond"] = dict(raw["depth_cond"])
-    raw["depth_cond"]["sim_mode"] = "none"
-    raw["depth_cond"]["sim_freq_map_path"] = ""
-    raw["depth_cond"]["sim_freq_map_sha256"] = ""
+    raw = without_sparse_simulation(load_saved_args(ckpt))
     mcfg = rebuild_metric_cfg(raw)
     if not encoder_cache:
         mcfg.encoder_cache.enabled = False
@@ -173,6 +169,22 @@ def load_saved_args(ckpt: dict) -> dict:
         )
     saved = ckpt["args"]
     return dict(vars(saved)) if not isinstance(saved, dict) else dict(saved)
+
+
+def without_sparse_simulation(raw: dict) -> dict:
+    """A run's saved config with its training-time sparse simulation switched
+    off, for a caller that feeds its own sparse depth: the mode, a pixel_freq
+    run's map (its path is the training machine's), and the density range a
+    training clip drew from (train.depth_density_range, which validate()
+    refuses without a patch mode). None of them touches the model's layout."""
+    raw = dict(raw)
+    raw["depth_cond"] = dict(raw["depth_cond"])
+    raw["depth_cond"]["sim_mode"] = "none"
+    raw["depth_cond"]["sim_freq_map_path"] = ""
+    raw["depth_cond"]["sim_freq_map_sha256"] = ""
+    raw["train"] = dict(raw["train"])
+    raw["train"]["depth_density_range"] = None
+    return raw
 
 
 def rebuild_metric_cfg(raw: dict) -> MetricCfg:

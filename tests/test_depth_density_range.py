@@ -120,3 +120,26 @@ def test_flag_takes_two_numbers() -> None:
     cfg = tyro.cli(TrainCondCfg, args=["--depth-density-range", "0.001", "0.9"])
     assert cfg.depth_density_range == (0.001, 0.9)
     assert tyro.cli(TrainCondCfg, args=[]).depth_density_range is None
+
+
+def test_evaluation_loads_a_run_trained_with_a_density_range() -> None:
+    """The evaluation loaders rebuild a run's config with the sparse
+    simulation off; the density range must go with it or validate() refuses."""
+    import dataclasses
+
+    from model_io import rebuild_metric_cfg, without_sparse_simulation
+
+    trained = MetricCfg(
+        depth_cond=DepthCondCfg(sim_mode=SparseSimMode.TUBE_MASK),
+        train=TrainCondCfg(depth_density_range=(0.001, 0.9)),
+    ).validate()
+    raw = dataclasses.asdict(trained)
+    with pytest.raises(ValueError, match="random or tube_mask"):
+        rebuild_metric_cfg(
+            {**raw, "depth_cond": {**raw["depth_cond"], "sim_mode": "none"}}
+        )
+    mcfg = rebuild_metric_cfg(without_sparse_simulation(raw))
+    assert mcfg.depth_cond.sim_mode is SparseSimMode.NONE
+    assert mcfg.train.depth_density_range is None
+    # the saved snapshot is not edited
+    assert raw["train"]["depth_density_range"] == (0.001, 0.9)

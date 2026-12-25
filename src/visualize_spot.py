@@ -62,6 +62,7 @@ from finetune_depth import (
 )
 from streamvggt.utils.pose_enc import pose_encoding_to_extri_intri
 from eval.baselines.arms import PROMPTDA_CKPT_DEFAULT, load_promptda
+from model_io import without_sparse_simulation
 from visualize_depth import (
     _CONF_VMAX,
     _CONF_VMIN,
@@ -437,10 +438,7 @@ def main() -> None:
     # already keeps out of the experiment hash). Neutralise the unused mask
     # simulation rather than carry a dead cross-machine path. Nothing in the
     # model's key layout reads sim_*, so the state dict still matches.
-    raw["depth_cond"] = dict(raw["depth_cond"])
-    raw["depth_cond"]["sim_mode"] = "none"
-    raw["depth_cond"]["sim_freq_map_path"] = ""
-    raw["depth_cond"]["sim_freq_map_sha256"] = ""
+    raw = without_sparse_simulation(raw)
     mcfg = rebuild_metric_cfg(raw)
 
     pretrained_path = ""
