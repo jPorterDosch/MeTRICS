@@ -196,7 +196,9 @@ def test_completion_is_pooled_over_frames_not_sequences() -> None:
 
     def row(mae: float, frames: float) -> dict:
         blank = {p: P.EMPTY.as_dict() for p in BE.PROTOCOLS}
-        completion = {"mae_mm": mae, "rmse_mm": 2 * mae, "frames": frames}
+        scored = {"mae_mm": mae, "rmse_mm": 2 * mae, "frames": frames}
+        none = {"mae_mm": float("nan"), "rmse_mm": float("nan"), "frames": 0.0}
+        completion = {"published": scored, "sparse_aligned": scored, "metric": none}
         return {
             "dataset": "void_1500_test",
             "mode": "stream",
@@ -208,9 +210,27 @@ def test_completion_is_pooled_over_frames_not_sequences() -> None:
 
     out = BE.aggregate([row(10.0, 30), row(50.0, 10)], [])
     base = "void_1500_test/stream/d100"
-    assert out[f"{base}/completion_mae_mm"] == pytest.approx(20.0)
-    assert out[f"{base}/completion_rmse_mm"] == pytest.approx(40.0)
-    assert out[f"{base}/completion_frames"] == 40.0
+    for proto in ("published", "sparse_aligned"):
+        assert out[f"{base}/completion_{proto}_mae_mm"] == pytest.approx(20.0)
+        assert out[f"{base}/completion_{proto}_rmse_mm"] == pytest.approx(40.0)
+        assert out[f"{base}/completion_{proto}_frames"] == 40.0
+    # a model with no metric scale (a disparity baseline) has no metric row
+    assert np.isnan(out[f"{base}/completion_metric_mae_mm"])
+    assert out[f"{base}/completion_metric_frames"] == 0.0
+
+
+def test_completion_scores_only_the_pixels_a_protocol_scores() -> None:
+    from eval import protocols as P
+
+    gt = np.full((2, 4, 4), 2.0, np.float32)
+    pred = gt.copy()
+    pred[0, 0, 0] = 2.8  # the one wrong pixel
+    scored = np.ones_like(gt, dtype=bool)
+    scored[0, 0, 0] = False  # ...is one the protocol holds out
+    scored[1] = False  # and frame 1 could not be aligned
+    out = P.completion_metrics(pred, gt, 0.2, 5.0, scored=scored)
+    assert out == {"mae_mm": 0.0, "rmse_mm": 0.0, "frames": 1.0}
+    assert P.completion_metrics(pred, gt, 0.2, 5.0)["mae_mm"] == pytest.approx(25.0)
 
 
 def test_benchmark_feeds_the_sensor_when_asked(bench: Path) -> None:

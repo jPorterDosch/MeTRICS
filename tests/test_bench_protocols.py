@@ -397,6 +397,7 @@ class BenchmarkCfgAndAggregateTest(unittest.TestCase):
     def test_aggregate_means_over_sequences_and_skips_nan(self):
         def row(seq, mode, d, absrel):
             m = {"abs_rel": absrel, "rmse": 1.0, "delta1": 0.5, "frames": 10.0}
+            mm = {"mae_mm": 5.0, "rmse_mm": 9.0, "frames": 10.0}
             return {
                 "dataset": "bonn",
                 "sequence": seq,
@@ -407,6 +408,7 @@ class BenchmarkCfgAndAggregateTest(unittest.TestCase):
                 "published": dict(m),
                 "sparse_aligned": dict(m),
                 "metric": dict(m),
+                "completion": {p: dict(mm) for p in bench_eval.PROTOCOLS},
             }
 
         rows = [
