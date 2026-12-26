@@ -23,11 +23,13 @@ RECORD = "src/eval/baselines/reproduction.json"
 
 
 def code_fingerprint() -> str:
-    """HEAD, plus a hash of the uncommitted CODE changes -- tracked diffs and
-    untracked files under src/, datasets_preprocess/, experiments/ and
-    third_party/, the reproduction record excluded since every run rewrites
-    it: two runs with the same string ran the same code. Call it when a run
-    STARTS: the code imported then is the code that runs."""
+    """HEAD, plus a hash of the uncommitted changes to TRACKED code under
+    src/, datasets_preprocess/, experiments/ and third_party/, the
+    reproduction record excluded since every run rewrites it. Untracked files
+    are left out: a scratch script lying in the checkout would otherwise mark
+    every run as modified, and one that does run is recorded by content in
+    `code_files` (below). Call it when a run STARTS: the code imported then
+    is the code that runs."""
     git = ["git", "-C", str(REPO)]
     try:
         head = subprocess.check_output(
@@ -36,31 +38,11 @@ def code_fingerprint() -> str:
         diff = subprocess.check_output(
             [*git, "diff", "HEAD", "--", *CODE_PATHS, f":!{RECORD}"], text=True
         )
-        untracked = [
-            p
-            for p in subprocess.check_output(
-                [
-                    *git,
-                    "ls-files",
-                    "-z",
-                    "--others",
-                    "--exclude-standard",
-                    "--",
-                    *CODE_PATHS,
-                ],
-                text=True,
-            ).split("\0")
-            if p
-        ]
-        h = hashlib.sha1(diff.encode())
-        for rel in sorted(untracked):
-            h.update(rel.encode())
-            h.update((REPO / rel).read_bytes())
     except (OSError, subprocess.CalledProcessError, ValueError):
         return "unknown"
-    if not diff.strip() and not untracked:
+    if not diff.strip():
         return head
-    return f"{head}+{h.hexdigest()[:8]}"
+    return f"{head}+{hashlib.sha1(diff.encode()).hexdigest()[:8]}"
 
 
 def device_info() -> dict:

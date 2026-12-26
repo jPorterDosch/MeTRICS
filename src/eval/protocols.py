@@ -260,16 +260,28 @@ def metric_metrics(
 
 
 def completion_metrics(
-    pred_depth: np.ndarray, gt: np.ndarray, min_depth: float, max_depth: float
+    pred_depth: np.ndarray,
+    gt: np.ndarray,
+    min_depth: float,
+    max_depth: float,
+    scored: np.ndarray | None = None,
 ) -> dict[str, float]:
     """MAE and RMSE in millimetres, as the depth-completion literature
-    reports them (KITTI depth completion, VOID): no alignment; per frame over
-    the GT pixels with min_depth < gt < max_depth, the prediction clipped to
-    that range; then the mean over the frames that have such a pixel.
-    `frames` is their number, so sequences can be pooled by frame."""
+    reports them (KITTI depth completion, VOID): per frame over the GT pixels
+    with min_depth < gt < max_depth, the prediction clipped to that range;
+    then the mean over the frames that have such a pixel. `frames` is their
+    number, so sequences can be pooled by frame.
+
+    No alignment happens here: pass the raw metric depth, or a depth some
+    protocol already aligned (published_metrics, sparse_aligned_depth).
+    `scored` [S,H,W] bool narrows the scored pixels further -- the mask a
+    protocol scores on, e.g. sparse_aligned without the fed pixels."""
     _check_seq("pred_depth", pred_depth, gt)
     pred = np.clip(_finite_or_floor(pred_depth), max(min_depth, DEPTH_FLOOR), max_depth)
     valid = (gt > min_depth) & (gt < max_depth)
+    if scored is not None:
+        _check_seq("scored", scored, gt)
+        valid = valid & scored
     mae, rmse = [], []
     for p, g, v in zip(pred, gt, valid, strict=True):
         if not v.any():
@@ -328,7 +340,35 @@ def sparse_aligned_metrics(
     min_sparse_pixels: int = 2,
     native_disparity: bool = False,
 ) -> FrameMetrics:
-    """The `sparse_aligned` protocol.
+    """The `sparse_aligned` protocol: sparse_aligned_depth, scored."""
+    aligned, valid, clipped = sparse_aligned_depth(
+        pred_native,
+        sparse_depth,
+        sparse_mask,
+        pred_gt_res,
+        sparse_mask_gt_res,
+        gt,
+        max_depth,
+        min_sparse_pixels,
+        native_disparity,
+    )
+    return dataclasses.replace(vda_frame_metrics(aligned, gt, valid), clipped=clipped)
+
+
+def sparse_aligned_depth(
+    pred_native: np.ndarray,
+    sparse_depth: np.ndarray,
+    sparse_mask: np.ndarray,
+    pred_gt_res: np.ndarray,
+    sparse_mask_gt_res: np.ndarray,
+    gt: np.ndarray,
+    max_depth: float,
+    min_sparse_pixels: int = 2,
+    native_disparity: bool = False,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """The alignment of the `sparse_aligned` protocol. Returns (aligned depth
+    [S,H,W], the pixels the protocol scores [S,H,W] bool, the number of
+    frames whose fit was clipped to a constant by the s >= 0 bound).
 
     Per frame, (s, t) is fitted on the sparse-depth pixels at the model's own
     resolution (pred_native / sparse_depth / sparse_mask, [S,h,w]) and applied
@@ -392,9 +432,7 @@ def sparse_aligned_metrics(
         # fit would map a floored disparity to
         disp = np.clip(_finite_or_floor(disp), DEPTH_FLOOR, None)
         aligned[i] = np.clip(1.0 / disp, DEPTH_FLOOR, max_depth)
-    return dataclasses.replace(
-        vda_frame_metrics(aligned, gt, valid), clipped=int(clipped)
-    )
+    return aligned, valid, int(clipped)
 
 
 def _relative_pose(

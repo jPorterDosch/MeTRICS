@@ -39,6 +39,7 @@ millimetres, the numbers of the depth-completion literature.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 import zlib
@@ -429,7 +430,7 @@ def score_sequence(
     published, aligned = P.published_metrics(
         P.as_disparity(pred_gt, pred.output), gt, spec.max_depth
     )
-    sparse = P.sparse_aligned_metrics(
+    sparse_depth_gt, sparse_scored, sparse_clipped = P.sparse_aligned_depth(
         pred.depth,
         sparse_depth,
         sparse_mask,
@@ -439,11 +440,17 @@ def score_sequence(
         spec.max_depth,
         native_disparity=disparity,
     )
+    sparse = dataclasses.replace(
+        P.vda_frame_metrics(sparse_depth_gt, gt, sparse_scored),
+        clipped=sparse_clipped,
+    )
     # an affine-invariant disparity has no metric scale: nothing to score.
     # Every GT-valid pixel, the fed ones too, as depth completion is scored
     # (KITTI DC, NYUv2) and as `published` does; only sparse_aligned holds the
     # fed pixels out, because it is fitted on them
     metric = P.EMPTY if disparity else P.metric_metrics(pred_gt, gt, spec.max_depth)
+    depth_range = (spec.min_depth, spec.max_depth)
+    nothing = np.zeros_like(gt, dtype=bool)
     row = {
         "dataset": spec.name,
         "sequence": seq.name,
@@ -455,12 +462,18 @@ def score_sequence(
         "published": published.as_dict(),
         "sparse_aligned": sparse.as_dict(),
         "metric": metric.as_dict(),
-        # MAE and RMSE in mm, the depth-completion literature's numbers
-        "completion": (
-            P.completion_metrics(pred_gt[:0], gt[:0], spec.min_depth, spec.max_depth)
-            if disparity
-            else P.completion_metrics(pred_gt, gt, spec.min_depth, spec.max_depth)
-        ),
+        # MAE and RMSE in mm, the depth-completion literature's numbers, on
+        # the depth each protocol scores: aligned per video, aligned per
+        # frame to the fed pixels (which it holds out), and as predicted
+        "completion": {
+            "published": P.completion_metrics(aligned, gt, *depth_range),
+            "sparse_aligned": P.completion_metrics(
+                sparse_depth_gt, gt, *depth_range, scored=sparse_scored
+            ),
+            "metric": P.completion_metrics(
+                pred_gt, gt, *depth_range, scored=nothing if disparity else None
+            ),
+        },
     }
     return row, aligned
 
@@ -769,17 +782,20 @@ def aggregate(rows: list[dict], tae_rows: list[dict]) -> dict[str, float]:
             out[f"{base}/{proto}_n_scored"] = float(
                 sum(1 for r in rs if np.isfinite(r[proto]["abs_rel"]))
             )
-        # the mean over FRAMES, not over sequences: the literature's numbers
-        # are over the images of a test split (absent in rows before 2026-12-24)
-        done = [r["completion"] for r in rs if r.get("completion", {}).get("frames")]
-        frames = sum(c["frames"] for c in done)
-        for m in ("mae_mm", "rmse_mm"):
-            out[f"{base}/completion_{m}"] = (
-                sum(c[m] * c["frames"] for c in done) / frames
-                if frames
-                else float("nan")
-            )
-        out[f"{base}/completion_frames"] = float(frames)
+        # "completion_<protocol>_...": the depth-completion literature's MAE
+        # and RMSE, named apart from "<protocol>_rmse" above because they are
+        # computed differently -- millimetres, GT from min_depth up, and the
+        # mean over the FRAMES of the split rather than over its sequences
+        for proto in PROTOCOLS:
+            done = [c for r in rs if (c := r["completion"][proto])["frames"]]
+            frames = sum(c["frames"] for c in done)
+            for m in ("mae_mm", "rmse_mm"):
+                out[f"{base}/completion_{proto}_{m}"] = (
+                    sum(c[m] * c["frames"] for c in done) / frames
+                    if frames
+                    else float("nan")
+                )
+            out[f"{base}/completion_{proto}_frames"] = float(frames)
     tgroups: dict[tuple[str, str, str], list[dict]] = {}
     for r in tae_rows:
         tgroups.setdefault(
